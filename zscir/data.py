@@ -1,0 +1,154 @@
+"""Dataset boundaries: filenames, candidate pools and evaluation labels are distinct."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image
+
+
+@dataclass(frozen=True)
+class ImageSpec:
+    path: Path
+    # Only GeneCIS attribute tasks use the original (x, y, width, height).
+    crop: tuple[float, float, float, float] | None = None
+
+    def open(self) -> Image.Image:
+        with Image.open(self.path) as image:
+            return self._decode(image)
+
+    def _decode(self, image: Image.Image) -> Image.Image:
+        if self.crop is None:
+            return image.convert("RGB")
+        from .genecis import crop_attribute
+
+        return crop_attribute(image, self.crop)
+
+
+@dataclass
+class Dataset:
+    name: str
+    split: str
+    queries: list[dict]
+    labels: dict[str, dict]
+    gallery: dict[str, ImageSpec]
+    pools: dict[str, list[str]]
+
+    def pool(self, query: dict) -> list[str]:
+        """Return the permitted IDs. The retriever still needs to mask the reference."""
+        return self.pools[query["id"] if self.name == "genecis" else query["group"]]
+
+    def check(self) -> None:
+        if not self.queries or not self.gallery:
+            raise ValueError("Empty dataset")
+        unique = {q["id"] for q in self.queries}
+        if len(unique) != len(self.queries) or unique != self.labels.keys():
+            raise ValueError("Duplicate query IDs or mismatched query and label IDs")
+        lookup = {}
+        for key, pool in self.pools.items():
+            ids = set(pool)
+            if not ids or len(ids) != len(pool) or not ids.issubset(self.gallery.keys()):
+                raise ValueError(f"Duplicate, missing or invalid gallery IDs in {key}")
+            lookup[key] = ids
+        for q in self.queries:
+            qid, ref = q["id"], q["reference"]
+            if set(q) != {"id", "reference", "instruction", "group"}:
+                raise ValueError(f"Unexpected inference field for {qid}")
+            if not isinstance(q["instruction"], str) or not q["instruction"].strip():
+                raise ValueError(f"Empty instruction for {qid}")
+            pool = lookup[qid if self.name == "genecis" else q["group"]]
+            if ref not in self.gallery or (self.name != "genecis" and ref not in pool):
+                raise ValueError(f"Missing reference {ref} for {qid}")
+            label = self.labels[qid]
+            targets, members = label["targets"], label["members"]
+            if (
+                not targets
+                or ref in targets
+                or len(set(targets)) != len(targets)
+                or not set(targets) <= pool
+            ):
+                raise ValueError(f"Invalid or missing target ID for {qid}")
+            if self.name == "cirr" and (
+                len(set(members)) != len(members)
+                or ref not in members
+                or not set(targets) <= set(members) <= pool
+            ):
+                raise ValueError(f"Invalid CIRR group for {qid}")
+
+
+def read_json(path: Path):
+    # json.load normally hides repeated image IDs in CIRR split dictionaries.
+    def unique_keys(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError(f"Duplicate JSON key in {path}")
+        return values
+
+    with path.open(encoding="utf-8-sig") as file:
+        return json.load(file, object_pairs_hook=unique_keys)
+
+
+def image_id(value) -> str:
+    if type(value) not in (str, int) or not str(value).strip():
+        raise ValueError(f"Invalid ID {value!r}")
+    return str(value)
+
+
+def relative_path(value: str) -> Path:
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts or not path.name:
+        raise ValueError(f"Invalid relative image path {value!r}")
+    return path
+
+
+def expect_count(what: str, actual: int, expected: int) -> None:
+    if actual != expected:
+        raise ValueError(f"{what}: expected {expected}, got {actual}")
+
+
+def load_dataset(
+    dataset: str, root: Path, mode: str, seed: int = 17, *, strict: bool = True
+) -> Dataset:
+    """Read official metadata. strict=False relaxes counts only for local fixtures."""
+    from . import circo, cirr, fashioniq, genecis
+
+    readers = {"cirr": cirr, "circo": circo, "fashioniq": fashioniq, "genecis": genecis}
+    if dataset not in readers:
+        raise ValueError(f"Unsupported dataset {dataset}")
+    if mode != "full" and (dataset != "cirr" or mode not in cirr.TRAIN_SIZES):
+        raise ValueError("Only CIRR train supports smoke/dev/pilot. Use full for validation.")
+    data = readers[dataset].read(Path(root), mode, seed, strict)
+    data.gallery = dict(sorted(data.gallery.items()))
+    data.check()
+    return data
+
+
+def validate_images(dataset: Dataset, missing_path: Path) -> str:
+    """Decode every image and fingerprint the content and crop, independent of mount path."""
+    digest = hashlib.sha256()
+    errors = []
+    for iid in sorted(dataset.gallery):
+        spec = dataset.gallery[iid]
+        try:
+            raw = spec.path.read_bytes()
+            with Image.open(io.BytesIO(raw)) as image:
+                with spec._decode(image) as decoded:
+                    decoded.load()
+            stamp = (iid, spec.crop, hashlib.sha256(raw).hexdigest())
+            digest.update(json.dumps(stamp, separators=(",", ":")).encode() + b"\n")
+        except (OSError, ValueError, Image.DecompressionBombError, SyntaxError) as exc:
+            errors.append((iid, str(spec.path), str(exc)))
+    missing_path = Path(missing_path)
+    missing_path.parent.mkdir(parents=True, exist_ok=True)
+    with missing_path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(("image_id", "path", "error"))
+        writer.writerows(errors)
+    if errors:
+        raise ValueError(f"{len(errors)} missing or unreadable images. See {missing_path}")
+    return digest.hexdigest()

@@ -1,0 +1,47 @@
+{
+  "WISER": {
+    "url": "https://github.com/Physicsmile/WISER.git",
+    "commit": "c48c114e498aaa4e1db271e8f265ec24700509c0",
+    "commands": [
+      "bash run_step1.sh",
+      "bash run_step2.sh"
+    ]
+  },
+  "SLERP-TAT": {
+    "url": "https://github.com/youngkyunJang/SLERP-TAT.git",
+    "commit": "8c2fe6833bfd7912c86736606e88d7ce0457aa41",
+    "commands": []
+  },
+  "CIReVL": {
+    "url": "https://github.com/ExplainableML/Vision_by_Language.git",
+    "commit": "a8ba813e6afb1057c20239480f170c21a5dd8d5b",
+    "commands": [
+      "python src/main.py"
+    ]
+  },
+  "OSrCIR": {
+    "url": "https://github.com/Pter61/osrcir.git",
+    "commit": "0a8e8671c7cd5fc0a7412f2338813b060e59adc6",
+    "commands": [
+      "python src/demo.py"
+    ]
+  },
+  "LDRE": {
+    "url": "https://github.com/sotayang/LDRE.git",
+    "commit": "e11f4701374d06f6575109e5812c189285017f70",
+    "commands": [
+      "python src/dense_caption_generator.py",
+      "python src/reasoning_and_editing.py",
+      "python src/divergent_caption_ensemble.py"
+    ]
+  },
+  "G-MIXER": {
+    "url": "https://github.com/maya0395/gmixer.git",
+    "commit": "40b311bec2ce931b78bfa2b8ab88a7a26aaa5f2e",
+    "commands": [
+      "jupyter nbconvert --execute --to notebook --output executed_dress src/0_dress.ipynb",
+      "jupyter nbconvert --execute --to notebook --output executed_shirt src/0_shirt.ipynb",
+      "jupyter nbconvert --execute --to notebook --output executed_toptee src/0_toptee.ipynb"
+    ]
+  }
+}

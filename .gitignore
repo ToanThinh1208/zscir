@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.tmp
+.venv/
+.ruff_cache/
+.ipynb_checkpoints/
+.env*
+data/
+weights/
+zscir_runs/
+*.npy
+*.npz
+*.safetensors
+*.pt
+*.zip

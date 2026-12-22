@@ -1,0 +1,11 @@
+-r requirements-cpu.txt
+
+# Real runs on Kaggle / Colab. Keep a matched CUDA torch/torchvision pair.
+torch>=2.6,<3
+torchvision>=0.21,<1
+open_clip_torch==3.2.0
+transformers==4.57.3
+accelerate==1.12.0
+bitsandbytes==0.48.2
+huggingface-hub>=0.34,<1
+safetensors>=0.4.3

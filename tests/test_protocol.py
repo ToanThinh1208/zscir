@@ -1,0 +1,126 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from zscir import cirr, data, demo, genecis, schema
+from zscir.common import PROJECT, read, save
+from zscir.models import Models
+
+
+class Protocol(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_disjoint_train(self):
+        queries = [dict(id=str(i), reference=str(i // 2)) for i in range(500)]
+        seen = set()
+        for mode, n in cirr.TRAIN_SIZES.items():
+            batch = cirr.sample_train(queries, mode, 17)
+            self.assertEqual(batch, cirr.sample_train(queries[::-1], mode, 17))
+            self.assertEqual(len(batch), n)
+            refs = {q["reference"] for q in batch}
+            self.assertTrue(seen.isdisjoint(refs))
+            seen |= refs
+
+    def test_cirr_full_and_decode(self):
+        ids = ["a", "b", "c", "d"]
+        save(
+            self.root / "captions/cap.rc2.val.json",
+            [
+                dict(
+                    pairid=1,
+                    reference="a",
+                    target_hard="d",
+                    caption="an edit",
+                    img_set=dict(members=ids),
+                )
+            ],
+        )
+        save(self.root / "image_splits/split.rc2.val.json", {i: i + ".png" for i in ids})
+        ds = data.load_dataset("cirr", self.root, "full", strict=False)
+        self.assertEqual(set(ds.queries[0]), {"id", "instruction", "reference", "group"})
+        self.assertEqual(ds.labels["1"]["targets"], ["d"])
+        log = self.root / "missing_files.csv"
+        with self.assertRaises(ValueError):
+            data.validate_images(ds, log)
+        self.assertIn("d.png", log.read_text())
+        for i in ids:
+            Image.new("RGB", (5, 5)).save(self.root / (i + ".png"))
+        a = data.validate_images(ds, log)
+        Image.new("RGB", (5, 5), "red").save(self.root / "a.png")
+        self.assertNotEqual(a, data.validate_images(ds, log))
+
+    def test_other_pools(self):
+        save(
+            self.root / "annotations/val.json",
+            [
+                dict(
+                    id=3,
+                    reference_img_id=1,
+                    relative_caption="new",
+                    shared_concept="SECRET",
+                    gt_img_ids=[2, 3],
+                    target_img_id=2,
+                )
+            ],
+        )
+        save(
+            self.root / "annotations/image_info_unlabeled2017.json",
+            dict(images=[dict(id=i, file_name=f"{i}.jpg") for i in range(1, 5)]),
+        )
+        ds = data.load_dataset("circo", self.root, "full", strict=False)
+        self.assertNotIn("SECRET", str(ds.queries))
+        self.assertEqual(ds.labels["3"]["targets"], ["2", "3"])
+        for g in ["dress", "shirt", "toptee"]:
+            save(
+                self.root / f"captions/cap.{g}.val.json",
+                [dict(candidate=g, target=g + "2", captions=["one", "two"])],
+            )
+            save(self.root / f"image_splits/split.{g}.val.json", [g, g + "2"])
+        ds = data.load_dataset("fashioniq", self.root, "full", strict=False)
+        self.assertEqual(ds.queries[0]["instruction"], "one and two")
+        self.assertEqual(ds.pool(ds.queries[0]), ["dress", "dress2"])
+
+    def test_genecis(self):
+        im = genecis.crop_attribute(Image.new("RGB", (100, 100), "white"), [10, 20, 10, 20])
+        self.assertEqual(im.size, (34, 34))
+        self.assertEqual(im.getpixel((0, 0)), (0, 0, 0))
+        for g in ["focus_attribute", "change_attribute", "focus_object", "change_object"]:
+            save(
+                self.root / f"genecis/{g}.json",
+                [
+                    dict(
+                        condition="hat",
+                        reference=dict(val_image_id=9),
+                        target=dict(val_image_id=2),
+                        gallery=[dict(val_image_id=i) for i in [1, 3, 4, 4]],
+                    )
+                ],
+            )
+        ds = data.load_dataset("genecis", self.root, "full", strict=False)
+        self.assertEqual(len(ds.queries), 4)
+        self.assertEqual(len(ds.pool(ds.queries[0])), 4)
+        self.assertEqual(ds.pool(ds.queries[0])[1], ds.labels[ds.queries[0]["id"]]["targets"][0])
+
+    def test_freeze_conditions_and_blind_verifier(self):
+        config = read(PROJECT / "config/default.json")["model"]
+        model = Models(config, read(PROJECT / "config/prompts.json"))
+        raw = demo.DemoModels().generate("initial", [demo.picture("x1")])
+        obj = json.loads(raw)
+        obj["conditions"][0]["negative"] = "another object"
+        obj["conditions"][1]["evidence"] = "guessed"
+        _, c = schema.parse_initial(json.dumps(obj), demo.INSTRUCTION)
+        self.assertEqual(len(c), 2)
+        self.assertIsNone(c[0]["positive"])
+        self.assertRaises(ValueError, schema.parse_verdict, '{"verdicts":{"c1":"pass"}}', c)
+        self.assertRaises(ValueError, schema.parse_rewrite, '{"q1":"a","q1":"b"}')
+        fields = dict(conditions=c, instruction=demo.INSTRUCTION)
+        model._messages("verify", [1, 2], fields)
+        for forbidden in ("target", "rank", "method", "members", "score"):
+            with self.assertRaises(ValueError):
+                model._messages("verify", [1, 2], dict(fields, **{forbidden: 1}))

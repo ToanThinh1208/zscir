@@ -1,0 +1,26 @@
+{
+  "version": "zscir-v3.1-qwen7b",
+  "seed": 17,
+  "bootstrap": 10000,
+  "random_seeds": 10,
+  "shard_size": 25,
+  "tau": 0.02,
+  "beta": 1.0,
+  "gamma": 0.05,
+  "model": {
+    "clip_model": "ViT-B-32",
+    "clip_pretrained": "laion2b_s34b_b79k",
+    "clip_repo": "laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
+    "clip_revision": "1a25a446712ba5ee05982a381eed697ef9b435cf",
+    "clip_image_size": 224,
+    "clip_batch": 32,
+    "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct",
+    "vlm_revision": "cc594898137f460bfe9f0759e9844b3ce807cfb5",
+    "quantization": "nf4",
+    "compute_dtype": "float16",
+    "min_pixels": 50176,
+    "max_pixels": 401408,
+    "max_new_tokens": 384,
+    "double_quant": true
+  }
+}
