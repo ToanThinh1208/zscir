@@ -1,0 +1,191 @@
+"""Build portable per-benchmark folders, using the same readers as inference."""
+
+import json
+import shutil
+import subprocess
+import tempfile
+import zipfile
+import zlib
+from pathlib import Path
+
+from zscir.common import digest, file_hash, save
+from zscir.data import load_dataset, relative_path, validate_images
+
+NAMES = ("cirr", "circo", "fashioniq", "genecis")
+WISER = "aecb71b8cfd5a3d40027df2355e0cca9cfeeb022"
+COCO = "https://images.cocodataset.org/"
+VG = "https://cs.stanford.edu/people/rak248/VG_100K_2/"
+SOURCES = {
+    "cirr": "Cuberick-Orion/CIRR/2276fba2d2c53862c8ae79ea18e1f1ae03719f56",
+    "circo": "miccunifi/CIRCO/ba9a9346a8840513bc5d0beccdaf6dd0f5c3c6fa",
+    "fashioniq": "XiaoxiaoGuo/fashion-iq/f71b16c3b09ef03b02c0fed160fa072fb3b8aa16",
+    "genecis": "facebookresearch/genecis/0c5c968c01b8ccffcc0990af2b430d21d7a12f49",
+}
+FILES = {
+    "cirr": [
+        f"{folder}/{prefix}.rc2.{split}.json"
+        for split in ("train", "val")
+        for folder, prefix in (("captions", "cap"), ("image_splits", "split"))
+    ],
+    "fashioniq": [
+        f"{folder}/{prefix}.{group}.val.json"
+        for group in ("dress", "shirt", "toptee")
+        for folder, prefix in (("captions", "cap"), ("image_splits", "split"))
+    ],
+    "circo": ["annotations/val.json"],
+    "genecis": [
+        f"genecis/{task}.json"
+        for task in ("focus_attribute", "focus_object", "change_object", "change_attribute")
+    ],
+}
+INDEX = "annotations/image_info_unlabeled2017.json"
+
+
+def fetch(url, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        return path
+    part = path.with_suffix(path.suffix + ".part")
+    subprocess.run(
+        [
+            "curl",
+            "-fL",
+            "--retry",
+            "4",
+            "--retry-delay",
+            "3",
+            "--connect-timeout",
+            "30",
+            "-C",
+            "-",
+            "-o",
+            str(part),
+            url,
+        ],
+        check=True,
+    )
+    part.replace(path)
+    return path
+
+
+def metadata(name, root):
+    for rel in FILES[name]:
+        path = fetch(f"https://raw.githubusercontent.com/{SOURCES[name]}/{rel}", root / rel)
+        json.loads(path.read_text(encoding="utf8"))
+
+
+def unpack_zip(path, root, select):
+    with zipfile.ZipFile(path) as archive:
+        for entry in archive.infolist():
+            if entry.is_dir():
+                continue
+            rel = select(Path(entry.filename).name)
+            if rel is None:
+                continue
+            dest = root / relative_path(str(rel))
+            if dest.is_file() and dest.stat().st_size == entry.file_size:
+                with dest.open("rb") as existing:
+                    crc = 0
+                    for chunk in iter(lambda: existing.read(1024 * 1024), b""):
+                        crc = zlib.crc32(chunk, crc)
+                if crc == entry.CRC:
+                    continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(dest.suffix + ".part")
+            with archive.open(entry) as src, tmp.open("wb") as out:
+                shutil.copyfileobj(src, out)
+            tmp.replace(dest)
+
+
+def install(name, root, cache, keep=False):
+    metadata(name, root)
+    cache.mkdir(exist_ok=True, parents=True)
+    sources = []
+
+    def extract(url, select):
+        path = fetch(url, cache / url.split("/")[-1])
+        unpack_zip(path, root, select)
+        sources.append(url)
+        if not keep:
+            path.unlink()
+
+    if name in ("cirr", "fashioniq"):
+        filename = "CIRR.zip" if name == "cirr" else "fashion-iq.7z"
+        url = f"https://huggingface.co/datasets/Physicsmile/WISER/resolve/{WISER}/{filename}"
+        if name == "cirr":
+            paths = {}
+            for split in ("train", "val"):
+                for rel in json.loads(
+                    (root / f"image_splits/split.rc2.{split}.json").read_text()
+                ).values():
+                    paths[Path(rel).name] = rel
+            extract(url, paths.get)
+        else:
+            import py7zr
+
+            path = fetch(url, cache / filename)
+            ids = set()
+            for rel in FILES[name]:
+                if rel.startswith("image_splits"):
+                    ids.update(json.loads((root / rel).read_text()))
+            with tempfile.TemporaryDirectory(dir=root) as work:
+                with py7zr.SevenZipFile(path) as archive:
+                    targets = [
+                        p
+                        for p in archive.getnames()
+                        if Path(p).stem in ids and Path(p).suffix.lower() in (".jpg", ".jpeg", ".png")
+                    ]
+                    for item in targets:
+                        relative_path(item)
+                    if not targets:
+                        raise ValueError("Không tìm thấy ảnh ASIN trong fashion-iq.7z")
+                    archive.extract(path=work, targets=targets)
+                (root / "images").mkdir(exist_ok=True)
+                for item in targets:
+                    src = Path(work) / item
+                    if src.is_symlink() or not src.resolve().is_relative_to(Path(work).resolve()):
+                        raise ValueError(item)
+                    src.replace(root / "images" / src.name)
+            sources.append(url)
+            if not keep:
+                path.unlink()
+    elif name == "circo":
+        extract(
+            COCO + "annotations/image_info_unlabeled2017.zip",
+            lambda f: INDEX if f == Path(INDEX).name else None,
+        )
+        extract(
+            COCO + "zips/unlabeled2017.zip",
+            lambda f: "unlabeled2017/" + f if f.endswith(".jpg") else None,
+        )
+    elif name == "genecis":
+        ds = load_dataset(name, root, "full")
+        vg = {s.path.name for s in ds.gallery.values() if s.crop is not None}
+        coco = {s.path.name for s in ds.gallery.values() if s.crop is None}
+        for part in ("images.zip", "images2.zip"):
+            extract(VG + part, lambda f: "vg/" + f if f in vg else None)
+        extract(COCO + "zips/val2017.zip", lambda f: "val2017/" + f if f in coco else None)
+    save(
+        root / "sources.json",
+        dict(
+            images=sources,
+            annotations=SOURCES[name],
+            files={p: file_hash(root / p) for p in FILES[name]},
+        ),
+    )
+
+
+def check(name, root, out):
+    # An interrupted or failed recheck must not advertise an earlier success.
+    (out / "verified.json").unlink(missing_ok=True)
+    summary = {}
+    for mode in ["smoke", "full"] if name == "cirr" else ["full"]:
+        ds = load_dataset(name, root, mode)
+        summary[ds.split] = dict(
+            gallery=len(ds.gallery),
+            queries_checked=len(ds.queries),
+            query_ids_sha256=digest(sorted(ds.labels)),
+            images_sha256=validate_images(ds, out / f"errors_{mode}.csv"),
+        )
+    save(out / "verified.json", summary)
+    return summary

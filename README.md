@@ -3,7 +3,23 @@
 Xem [hướng dẫn chạy repo tác giả và chấm lại cùng Ours](docs/AUTHORS.md).
 Dự án triển khai `Ke_hoach_chay_ZSCIR_v3.docx` và `Proposal_ZSCIR_v3.docx`. Mục tiêu chính là so sánh P chọn theo khả năng phục hồi và mất thuộc tính với B4 chọn theo độ rộng khoảng thắng. Hai phương pháp dùng chung mô tả, phản hồi, bộ xác minh và luật nhận. Cách chia bảy bước, khóa dữ liệu, chạy tiếp và tách đo trực tiếp tham khảo [voi-defer tại fb932346b00b](https://github.com/ToanThinh1208/voi-defer/tree/fb932346b00b).
 
-## Bắt đầu với notebook
+## Chuẩn bị dữ liệu và EDA
+
+1. Chạy [01 · Cài dữ liệu](notebook/01_Prepare_Datasets.ipynb) trên CPU với Internet. Đặt `DATASET` thành `cirr`, `circo`, `fashioniq`, `genecis` hoặc `all`. Mặc định chỉ tải CIRR. Chọn từng bộ khi dung lượng hạn chế. Notebook chỉ lưu ảnh vào môi trường của bạn. Xem [nguồn và cấu trúc](docs/data.md).
+2. Chạy [02 · EDA](notebook/02_Dataset_EDA.ipynb) với cùng lựa chọn. Trên Kaggle, lưu output của 01, gắn bằng Add Input và điền `INPUT_ROOT` trỏ tới thư mục **data** chứa các bộ đã cài. Trên Colab, hai notebook mặc định dùng chung Drive. `VERIFY_IMAGES=False` chỉ đọc metadata, bỏ qua kiểm tra và hiển thị ảnh.
+3. Chạy notebook GPU bên dưới. Đặt `DATA_DIR` vào **thư mục con** tương ứng nếu không dùng tự dò. Full cần thêm CIRR train khi chưa có pilot. Chỉ gắn các phiên bản dữ liệu muốn dùng.
+
+Gốc mặc định là `/kaggle/working/ZSCIR` hoặc `/content/drive/MyDrive/ZSCIR`.
+
+```text
+data/{cirr,circo,fashioniq,genecis}/    ảnh, annotation, sources.json, checks/
+eda/{cirr,circo,fashioniq,genecis}/     queries.csv, groups.csv, distributions.png, examples.png
+```
+
+## Bắt đầu với notebook GPU
+
+Mỗi lần khởi tạo Cell 0, notebook tạo một log riêng trong `/kaggle/working/zscir_logs/` hoặc `MyDrive/ZSCIR/zscir_logs/`. Sau mỗi cell trong phần được ghi log, kể cả khi Python báo lỗi, notebook cập nhật `<dataset>_<mode>_<UTC>.zip` gồm console Python, trạng thái, thời lượng, cấu hình và bảng báo cáo đã có. Nếu kernel bị tắt đột ngột, ZIP giữ đến cell đã đóng gói gần nhất. Log thô nằm cạnh ZIP. Không thay thế `results.zip` hoặc thư mục cần để resume. Đây là pipeline zero-shot, không huấn luyện trọng số Qwen.
+
 
 Mở [ZSCIR_Kaggle_Colab.ipynb](notebook/ZSCIR_Kaggle_Colab.ipynb) trên Kaggle hoặc Colab. Cell 0 tự động `git clone https://github.com/ToanThinh1208/zscir` (hoặc dùng thư mục repo sẵn có) nên không cần giải nén mã nguồn.
 

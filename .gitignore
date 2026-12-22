@@ -13,3 +13,6 @@ zscir_runs/
 *.safetensors
 *.pt
 *.zip
+
+zscir_logs/
+_zscir_downloads/
