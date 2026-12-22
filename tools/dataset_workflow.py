@@ -5,8 +5,11 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
+import urllib.request
 import zipfile
 import zlib
+from http.client import HTTPException
 from pathlib import Path
 
 from zscir.common import digest, file_hash, save
@@ -45,6 +48,64 @@ FILES = {
 INDEX = "annotations/image_info_unlabeled2017.json"
 
 
+# Sizes from Stanford Content-Range. Never append a full response to a partial ZIP.
+VG_BYTES = {VG + "images.zip": 9731705982, VG + "images2.zip": 5471658058}
+
+
+def _vg_range(url, part, start, end, total):
+    req = urllib.request.Request(
+        url, headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+    )
+    with urllib.request.urlopen(req, timeout=90) as response:
+        actual = response.headers.get("Content-Range")
+        if response.status != 206 or actual != f"bytes {start}-{end}/{total}":
+            raise ValueError(
+                f"Máy chủ không trả đúng vùng byte {start}-{end}: {response.status}, {actual}. Giữ nguyên {part}"
+            )
+        with part.open("ab") as stream:
+            remaining = end - start + 1
+            while remaining:
+                block = response.read(min(1024**2, remaining))
+                if not block:
+                    raise ConnectionError("Stanford đóng kết nối sớm")
+                stream.write(block)
+                remaining -= len(block)
+
+
+def _fetch_vg(url, path, part):
+    total = VG_BYTES[url]
+    failures = 0
+    while True:
+        start = part.stat().st_size if part.exists() else 0
+        if start > total:
+            raise ValueError(f"File tải dở vượt kích thước dự kiến: {part}")
+        if start == total:
+            break
+        end = min(total, start + 64 * 1024**2) - 1
+        print(f"{path.name}: {start:,}/{total:,} bytes ({100 * start / total:.1f}%)", flush=True)
+        try:
+            _vg_range(url, part, start, end, total)
+        except (OSError, HTTPException) as exc:
+            failures += 1
+            if (
+                failures >= 8
+                or isinstance(exc, (PermissionError, FileNotFoundError))
+                or getattr(exc, "errno", None) == 28
+            ):
+                raise RuntimeError(f"Tải {url} gián đoạn. Giữ {part} để chạy tiếp. {exc}") from exc
+            delay = min(2**failures, 30)
+            print(f"{exc}. Thử lại sau {delay}s", flush=True)
+            time.sleep(delay)
+        else:
+            failures = 0
+    with zipfile.ZipFile(part) as archive:
+        if not archive.namelist():
+            raise ValueError(f"ZIP rỗng: {part}")
+    part.replace(path)
+    print(f"{path.name}: 100%", flush=True)
+    return path
+
+
 def fetch(url, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     is_index = url in {host + "annotations/image_info_unlabeled2017.zip" for host in (COCO, COCO_ALT)}
@@ -53,6 +114,8 @@ def fetch(url, path):
             raise ValueError(f"SHA-256 không khớp. Hãy di chuyển file cache rồi thử lại: {path}")
         return path
     part = path.with_suffix(path.suffix + ".part")
+    if url in VG_BYTES:
+        return _fetch_vg(url, path, part)
     urls = [url]
     if url.startswith(COCO):
         urls.append(COCO_ALT + url[len(COCO) :])
