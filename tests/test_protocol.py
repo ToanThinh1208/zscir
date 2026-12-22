@@ -177,6 +177,50 @@ class Protocol(unittest.TestCase):
         }
         self.assertEqual(set(gen_a.gallery), expected_ids)
 
+    def test_fashioniq_nested_and_flat_layouts(self):
+        # Layout 1: flat JSONs + resized_images/<group>/<id>.jpg
+        flat = self.root / "flat_fiq"
+        for g in ("dress", "shirt", "toptee"):
+            save(
+                flat / f"cap.{g}.val.json",
+                [
+                    dict(candidate=f"{g}_{i}", target=f"{g}_{i + 10}", captions=["x", "y"])
+                    for i in range(1, 5)
+                ],
+            )
+            save(flat / f"split.{g}.val.json", [f"{g}_{i}" for i in range(1, 5)] + [f"{g}_{i + 10}" for i in range(1, 5)])
+            img_dir = flat / "resized_images" / g
+            img_dir.mkdir(parents=True, exist_ok=True)
+            for i in list(range(1, 5)) + list(range(11, 15)):
+                Image.new("RGB", (4, 4)).save(img_dir / f"{g}_{i}.jpg")
+        for mode in ("full", "smoke"):
+            ds = data.load_dataset("fashioniq", flat, mode, strict=False)
+            self.assertEqual(len(ds.queries), 12 if mode == "full" else 10)
+            self.assertTrue(all(spec.path.is_file() for spec in ds.gallery.values()))
+
+        # Layout 2: nested package folder with standard subdirs + .jpeg images
+        nested = self.root / "nested_fiq"
+        pkg = nested / "fashioniq_pkg"
+        (pkg / "images").mkdir(parents=True, exist_ok=True)
+        for g in ("dress", "shirt", "toptee"):
+            save(
+                pkg / f"captions/cap.{g}.val.json",
+                [
+                    dict(candidate=f"{g}_{i}", target=f"{g}_{i + 10}", captions=["x", "y"])
+                    for i in range(1, 5)
+                ],
+            )
+            save(
+                pkg / f"image_splits/split.{g}.val.json",
+                [f"{g}_{i}" for i in range(1, 5)] + [f"{g}_{i + 10}" for i in range(1, 5)],
+            )
+            for i in list(range(1, 5)) + list(range(11, 15)):
+                Image.new("RGB", (4, 4)).save(pkg / "images" / f"{g}_{i}.jpeg")
+        for mode in ("full", "smoke"):
+            ds = data.load_dataset("fashioniq", nested, mode, strict=False)
+            self.assertEqual(len(ds.queries), 12 if mode == "full" else 10)
+            self.assertTrue(all(spec.path.is_file() for spec in ds.gallery.values()))
+
     def test_freeze_conditions_and_blind_verifier(self):
         config = read(PROJECT / "config/default.json")["model"]
         model = Models(config, read(PROJECT / "config/prompts.json"))
