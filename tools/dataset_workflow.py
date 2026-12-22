@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 import zlib
@@ -121,6 +122,62 @@ def unpack_zip(path, root, select):
             tmp.replace(dest)
 
 
+def unpack_fashioniq(path, root, ids):
+    """WISER wraps images.tar.gz inside a solid 7z. Also accept flat mirrors."""
+    import py7zr
+
+    missing = set(ids)
+    images = root / "images"
+    images.mkdir(exist_ok=True, parents=True)
+
+    def wanted(item):
+        return item.suffix.lower() in (".jpg", ".jpeg", ".png") and item.stem in missing
+
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        tmp = Path(work).resolve()
+        with py7zr.SevenZipFile(path) as archive:
+            names = archive.getnames()
+            nested = [n for n in names if Path(n).name == "images.tar.gz"]
+            targets = nested or [n for n in names if wanted(Path(n))]
+            if not targets:
+                raise ValueError(
+                    f"Thiếu images.tar.gz và ảnh FashionIQ trong {path}. Các file đầu: {names[:5]}"
+                )
+            for n in targets:
+                relative_path(n)
+            print(f"FashionIQ: giải nén {len(targets)} file từ {path.name}", flush=True)
+            archive.extract(path=tmp, targets=targets)
+        for n in targets:
+            src = tmp / n
+            if src.is_symlink() or not src.resolve().is_relative_to(tmp) or not src.is_file():
+                raise ValueError(n)
+            if not nested:
+                if wanted(src):
+                    src.replace(images / src.name)
+                    missing.remove(src.stem)
+                continue
+            # Stream the inner tar. Never unpack arbitrary member paths or links.
+            with tarfile.open(src, mode="r|gz", bufsize=1024 * 1024) as tar:
+                for member in tar:
+                    item = Path(member.name)
+                    if not member.isfile() or not wanted(item):
+                        continue
+                    relative_path(member.name)
+                    stage = tmp / "current-image.part"
+                    with tar.extractfile(member) as source, stage.open("wb") as dest:
+                        shutil.copyfileobj(source, dest)
+                    stage.replace(images / item.name)
+                    missing.remove(item.stem)
+                    if len(missing) % 2000 == 0:
+                        print(f"FashionIQ: {len(ids) - len(missing)}/{len(ids)}", flush=True)
+                    if not missing:
+                        break
+    if missing:
+        raise ValueError(
+            f"FashionIQ thiếu {len(missing)}/{len(ids)} ASIN trong {path}. Ví dụ: {sorted(missing)[:8]}"
+        )
+
+
 def install(name, root, cache, keep=False):
     metadata(name, root)
     cache.mkdir(exist_ok=True, parents=True)
@@ -145,31 +202,12 @@ def install(name, root, cache, keep=False):
                     paths[Path(rel).name] = rel
             extract(url, paths.get)
         else:
-            import py7zr
-
             path = fetch(url, cache / filename)
             ids = set()
             for rel in FILES[name]:
                 if rel.startswith("image_splits"):
                     ids.update(json.loads((root / rel).read_text()))
-            with tempfile.TemporaryDirectory(dir=root) as work:
-                with py7zr.SevenZipFile(path) as archive:
-                    targets = [
-                        p
-                        for p in archive.getnames()
-                        if Path(p).stem in ids and Path(p).suffix.lower() in (".jpg", ".jpeg", ".png")
-                    ]
-                    for item in targets:
-                        relative_path(item)
-                    if not targets:
-                        raise ValueError("Không tìm thấy ảnh ASIN trong fashion-iq.7z")
-                    archive.extract(path=work, targets=targets)
-                (root / "images").mkdir(exist_ok=True)
-                for item in targets:
-                    src = Path(work) / item
-                    if src.is_symlink() or not src.resolve().is_relative_to(Path(work).resolve()):
-                        raise ValueError(item)
-                    src.replace(root / "images" / src.name)
+            unpack_fashioniq(path, root, ids)
             sources.append(url)
             if not keep:
                 path.unlink()
