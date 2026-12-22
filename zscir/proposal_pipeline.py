@@ -104,8 +104,8 @@ def setup_run(
     cfg, prompts, matrix = [read(folder / (i + ".json")) for i in ("default", "prompts", "experiments")]
     if mode not in (*matrix["train"], "full") or dataset not in matrix["full"]:
         raise ValueError("Unknown experiment")
-    if dataset != "cirr" and mode != "full":
-        raise ValueError("Train and demo are CIRR-only")
+    if dataset != "cirr" and mode not in ("full", "smoke"):
+        raise ValueError("Dev, pilot and demo are CIRR-only")
     if min(seed, bootstrap, random_seeds, cfg["shard_size"]) < 0 or not all(
         (bootstrap, random_seeds, cfg["shard_size"])
     ):
@@ -167,7 +167,11 @@ def setup_run(
             if stage == "dev"
             else [],
         )
-    methods = matrix["full"][dataset][:] if mode == "full" else matrix["train"][mode][:]
+    methods = (
+        matrix["full"][dataset][:]
+        if mode == "full" or (mode == "smoke" and dataset != "cirr")
+        else matrix["train"][mode][:]
+    )
     if extended and mode == "full":
         methods.extend(matrix["extended"][dataset])
     cfg.update(

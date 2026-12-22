@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import random
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,6 +112,42 @@ def expect_count(what: str, actual: int, expected: int) -> None:
         raise ValueError(f"{what}: expected {expected}, got {actual}")
 
 
+def sample_smoke_queries(
+    queries: list[dict], quotas: dict[str, int] | None, seed: int, limit: int = 10
+) -> list[dict]:
+    """Deterministically select up to `limit` queries, preferring disjoint references."""
+    rng = random.Random(seed)
+    ordered = sorted(queries, key=lambda q: q["id"])
+    rng.shuffle(ordered)
+    selected: list[dict] = []
+    seen_ids: set[str] = set()
+    used_refs: set[str] = set()
+
+    def pick_from(candidates: list[dict], need: int) -> None:
+        for allow_dup_ref in (False, True):
+            for q in candidates:
+                if need <= 0:
+                    return
+                if q["id"] in seen_ids:
+                    continue
+                if not allow_dup_ref and q["reference"] in used_refs:
+                    continue
+                selected.append(q)
+                seen_ids.add(q["id"])
+                used_refs.add(q["reference"])
+                need -= 1
+
+    target = min(limit, len(ordered))
+    if quotas:
+        for group, quota in quotas.items():
+            group_items = [q for q in ordered if q["group"] == group]
+            pick_from(group_items, min(quota, target - len(selected)))
+    if len(selected) < target:
+        pick_from(ordered, target - len(selected))
+    selected.sort(key=lambda q: q["id"])
+    return selected
+
+
 def load_dataset(
     dataset: str, root: Path, mode: str, seed: int = 17, *, strict: bool = True
 ) -> Dataset:
@@ -120,8 +157,8 @@ def load_dataset(
     readers = {"cirr": cirr, "circo": circo, "fashioniq": fashioniq, "genecis": genecis}
     if dataset not in readers:
         raise ValueError(f"Unsupported dataset {dataset}")
-    if mode != "full" and (dataset != "cirr" or mode not in cirr.TRAIN_SIZES):
-        raise ValueError("Only CIRR train supports smoke/dev/pilot. Use full for validation.")
+    if mode not in ("full", "smoke") and (dataset != "cirr" or mode not in cirr.TRAIN_SIZES):
+        raise ValueError("Only CIRR train supports dev/pilot. Use smoke or full for other datasets.")
     data = readers[dataset].read(Path(root), mode, seed, strict)
     data.gallery = dict(sorted(data.gallery.items()))
     data.check()

@@ -1,6 +1,16 @@
 """FashionIQ validation. Each category remains a distinct retrieval pool."""
 
-from .data import Dataset, ImageSpec, expect_count, image_id, read_json, relative_path
+import random
+
+from .data import (
+    Dataset,
+    ImageSpec,
+    expect_count,
+    image_id,
+    read_json,
+    relative_path,
+    sample_smoke_queries,
+)
 
 
 def read(root, mode, seed, strict):
@@ -35,4 +45,25 @@ def read(root, mode, seed, strict):
                 )
             )
             labels[qid] = dict(targets=[image_id(row["target"])], members=[])
+    if mode == "smoke":
+        queries = sample_smoke_queries(queries, {"dress": 4, "shirt": 3, "toptee": 3}, seed)
+        labels = {q["id"]: labels[q["id"]] for q in queries}
+        rng = random.Random(seed)
+        new_pools = {}
+        keep = set()
+        for group in pools:
+            g_queries = [q for q in queries if q["group"] == group]
+            if not g_queries:
+                continue
+            required = sorted(
+                {q["reference"] for q in g_queries}
+                | {t for q in g_queries for t in labels[q["id"]]["targets"]}
+            )
+            extras = sorted(set(pools[group]) - set(required))
+            rng.shuffle(extras)
+            chosen = sorted(set(required) | set(extras[: max(0, 60 - len(required))]))
+            new_pools[group] = chosen
+            keep.update(chosen)
+        gallery = {k: v for k, v in gallery.items() if k in keep}
+        return Dataset("fashioniq", "smoke", queries, labels, gallery, new_pools)
     return Dataset("fashioniq", "val", queries, labels, gallery, pools)

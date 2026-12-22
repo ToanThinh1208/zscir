@@ -107,6 +107,76 @@ class Protocol(unittest.TestCase):
         self.assertEqual(len(ds.pool(ds.queries[0])), 4)
         self.assertEqual(ds.pool(ds.queries[0])[1], ds.labels[ds.queries[0]["id"]]["targets"][0])
 
+    def test_smoke_supports_all_datasets(self):
+        # CIRCO with >10 queries and >200 images
+        save(
+            self.root / "annotations/val.json",
+            [
+                dict(
+                    id=i,
+                    reference_img_id=i,
+                    relative_caption=f"edit {i}",
+                    gt_img_ids=[i + 100],
+                    target_img_id=i + 100,
+                )
+                for i in range(1, 16)
+            ],
+        )
+        save(
+            self.root / "annotations/image_info_unlabeled2017.json",
+            dict(images=[dict(id=i, file_name=f"{i}.jpg") for i in range(1, 251)]),
+        )
+        circo_a = data.load_dataset("circo", self.root, "smoke", strict=False)
+        circo_b = data.load_dataset("circo", self.root, "smoke", strict=False)
+        self.assertEqual(circo_a.split, "smoke")
+        self.assertEqual(len(circo_a.queries), 10)
+        self.assertEqual(circo_a.queries, circo_b.queries)
+        self.assertLessEqual(len(circo_a.gallery), 200)
+
+        # FashionIQ with >10 queries and >60 images per group
+        for g in ("dress", "shirt", "toptee"):
+            save(
+                self.root / f"captions/cap.{g}.val.json",
+                [
+                    dict(candidate=f"{g}_{i}", target=f"{g}_{i + 30}", captions=["a", "b"])
+                    for i in range(1, 7)
+                ],
+            )
+            save(self.root / f"image_splits/split.{g}.val.json", [f"{g}_{i}" for i in range(1, 81)])
+        fiq_a = data.load_dataset("fashioniq", self.root, "smoke", strict=False)
+        fiq_b = data.load_dataset("fashioniq", self.root, "smoke", strict=False)
+        self.assertEqual(fiq_a.split, "smoke")
+        self.assertEqual(len(fiq_a.queries), 10)
+        self.assertEqual(fiq_a.queries, fiq_b.queries)
+        self.assertEqual(set(fiq_a.pools), {"dress", "shirt", "toptee"})
+        for pool in fiq_a.pools.values():
+            self.assertLessEqual(len(pool), 60)
+
+        # GeneCIS with >10 queries across all 4 tasks
+        for g in ("focus_attribute", "change_attribute", "focus_object", "change_object"):
+            save(
+                self.root / f"genecis/{g}.json",
+                [
+                    dict(
+                        condition="hat",
+                        reference=dict(val_image_id=100 + i),
+                        target=dict(val_image_id=200 + i),
+                        gallery=[dict(val_image_id=300 + i), dict(val_image_id=400 + i)],
+                    )
+                    for i in range(4)
+                ],
+            )
+        gen_a = data.load_dataset("genecis", self.root, "smoke", strict=False)
+        gen_b = data.load_dataset("genecis", self.root, "smoke", strict=False)
+        self.assertEqual(gen_a.split, "smoke")
+        self.assertEqual(len(gen_a.queries), 10)
+        self.assertEqual(gen_a.queries, gen_b.queries)
+        self.assertEqual(set(gen_a.pools), {q["id"] for q in gen_a.queries})
+        expected_ids = {q["reference"] for q in gen_a.queries} | {
+            iid for p in gen_a.pools.values() for iid in p
+        }
+        self.assertEqual(set(gen_a.gallery), expected_ids)
+
     def test_freeze_conditions_and_blind_verifier(self):
         config = read(PROJECT / "config/default.json")["model"]
         model = Models(config, read(PROJECT / "config/prompts.json"))

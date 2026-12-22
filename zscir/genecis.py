@@ -2,7 +2,7 @@
 
 from PIL import Image
 
-from .data import Dataset, ImageSpec, expect_count, read_json
+from .data import Dataset, ImageSpec, expect_count, read_json, sample_smoke_queries
 
 
 def crop_attribute(image, box):
@@ -50,4 +50,15 @@ def read(root, mode, seed, strict):
             pools[qid] = sorted({answer} | {register(i) for i in row["gallery"]})
             queries.append(dict(id=qid, group=group, reference=ref, instruction=row["condition"]))
             labels[qid] = dict(targets=[answer], members=[])
+    if mode == "smoke":
+        queries = sample_smoke_queries(
+            queries,
+            {"focus_attribute": 3, "change_attribute": 3, "focus_object": 2, "change_object": 2},
+            seed,
+        )
+        labels = {q["id"]: labels[q["id"]] for q in queries}
+        pools = {q["id"]: pools[q["id"]] for q in queries}
+        keep = {q["reference"] for q in queries} | {i for p in pools.values() for i in p}
+        gallery = {k: v for k, v in gallery.items() if k in keep}
+        return Dataset("genecis", "smoke", queries, labels, gallery, pools)
     return Dataset("genecis", "val", queries, labels, gallery, pools)

@@ -1,9 +1,7 @@
-import base64
 import json
 import sys
 import tempfile
 import unittest
-import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -27,16 +25,20 @@ class Qwen7B(unittest.TestCase):
         self.assertEqual(self.cfg["vlm_revision"], "cc594898137f460bfe9f0759e9844b3ce807cfb5")
         book = read(PROJECT / "notebook/ZSCIR_Kaggle_Colab.ipynb")
         self.assertEqual(len(book["cells"]), 7)
-        line = next(
-            line_text
-            for line_text in book["cells"][0]["source"]
-            if line_text.startswith("    unpack_source(")
-        )
-        compressed = line.split('"')[3]
-        files = json.loads(zlib.decompress(base64.b64decode(compressed)))
-        for rel, text in files.items():
-            self.assertEqual((PROJECT / rel).read_text(encoding="utf8"), text, rel)
-        self.assertEqual(json.loads(files["config/default.json"]), self.config)
+        cell0 = "".join(book["cells"][0]["source"])
+        self.assertIn("https://github.com/ToanThinh1208/zscir", cell0)
+        self.assertIn('"git", "clone"', cell0)
+        self.assertNotIn("unpack_source", cell0)
+        self.assertNotIn("zlib.decompress", cell0)
+        self.assertIn("PRESETS", cell0)
+        self.assertIn('"smoke"', cell0)
+        self.assertIn('"full"', cell0)
+        self.assertNotIn('MODE == "check"', cell0)
+        self.assertNotIn('DATASET != "cirr"', cell0)
+        for cell in book["cells"][1:]:
+            source = "".join(cell["source"])
+            self.assertNotIn('MODE != "check"', source)
+            self.assertNotIn("MODE not in (", source)
 
     def test_loader_enforces_7b_and_double_quant(self):
         torch, transformers = Mock(), Mock()

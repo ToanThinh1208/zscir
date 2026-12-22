@@ -5,13 +5,14 @@ Dự án triển khai `Ke_hoach_chay_ZSCIR_v3.docx` và `Proposal_ZSCIR_v3.docx`
 
 ## Bắt đầu với notebook
 
-Mở [ZSCIR_Kaggle_Colab.ipynb](notebook/ZSCIR_Kaggle_Colab.ipynb) trên Kaggle hoặc Colab. Notebook chứa bản nén của mã nguồn và cấu hình, dùng được độc lập.
+Mở [ZSCIR_Kaggle_Colab.ipynb](notebook/ZSCIR_Kaggle_Colab.ipynb) trên Kaggle hoặc Colab. Cell 0 tự động `git clone https://github.com/ToanThinh1208/zscir` (hoặc dùng thư mục repo sẵn có) nên không cần giải nén mã nguồn.
 
-1. **Chọn GPU T4 hoặc GPU NVIDIA tương thích và bật Internet.** Để `MODE = "check"` như mặc định trên Kaggle/Colab rồi chọn Run All. Không cần gắn bộ ảnh khi thử bước này.
-2. Kiểm tra `zscir_runs/gpu_check.json`. Khi `ok` là true, cả OpenCLIP và Qwen đã chạy, ba câu trả lời JSON hợp lệ và bộ xử lý đã nhận ảnh. Tệp ghi cả tên GPU, revision, số token và VRAM đỉnh PyTorch. Lượt thử kỹ thuật này kết thúc ở Cell 0, các cell còn lại được bỏ qua.
-3. Gắn dữ liệu CIRR, đặt `DATA_DIR` đúng thư mục gốc, đổi `MODE = "smoke"` và chọn Run All. Chạy tiếp dev, pilot và full theo bảng bên dưới. Khi gặp lỗi CUDA hoặc dữ liệu, chương trình báo lỗi, không tự đổi sang mô phỏng.
+Notebook chỉ dùng **2 chế độ**, cả hai đều chạy trọn vẹn pipeline qua cả 7 cell:
 
-Mặc định trên máy cục bộ là `demo`. Đặt `MODE = "demo"` để kiểm tra mã trên CPU chỉ với NumPy, Pillow và Matplotlib. Chế độ này không tải checkpoint.
+1. **`MODE = "smoke"` (mặc định, `DATASET = "cirr" | "circo" | "fashioniq" | "genecis"`)**: chạy toàn bộ pipeline trên 10 truy vấn mẫu của bộ dữ liệu đã chọn với cấu hình nhẹ hơn (`bootstrap=500`, `random_seeds=2`, `shard_size=5`, `max_pixels=200704`, `max_new_tokens=256`, `core_only=True`, `extended=False`) để kiểm tra nhanh từ đầu đến cuối.
+2. **`MODE = "full"` (`DATASET = "cirr" | "circo" | "fashioniq" | "genecis"`)**: chạy toàn bộ pipeline với cấu hình tối đa (`bootstrap=10000`, `random_seeds=10`, `shard_size=25`, `max_pixels=401408`, `max_new_tokens=384`, `extended=True`). Nếu chưa đặt `PILOT_RUN`, Cell 0 tự động chạy `dev` rồi `pilot` trên CIRR (có hỗ trợ resume) trước khi vào `full`. Bật `measure_live=True` trong `PRESETS["full"]` nếu cần đo trực tiếp cho H3.
+
+Các chế độ rời (`check`, `demo`, `dev`, `pilot`, `review`, `posthoc`) vẫn dùng được qua CLI `python -m zscir.runner`. Chọn GPU T4 hoặc GPU NVIDIA tương thích và bật Internet khi chạy notebook trên Kaggle/Colab.
 
 **Thay đổi giao thức** · Phiên bản `zscir-v3.1-qwen7b` dùng [Qwen2.5-VL-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct/tree/cc594898137f460bfe9f0759e9844b3ce807cfb5) cho mọi lượt gọi VLM. Mọi truy vấn ảnh và chữ tiếp tục dùng cùng một mô hình. Các kết quả, ngưỡng dev và quyết định pilot của bản 3B không dùng lại cho 7B. Các tệp cũ vẫn còn nguyên khi tạo lượt chạy mới.
 
@@ -31,7 +32,7 @@ Khi chuyển sang ảnh thật, chọn một GPU NVIDIA hỗ trợ NF4, ưu tiê
 | 5 | verify_export | Đủ ID, bảng, hình, trạng thái giả thuyết, quyết định pilot |
 | 6 | posthoc | Lỗi và độ nhạy, cập nhật gói results.zip |
 
-Để dùng phiên bản mã đã sửa, đặt `PROJECT_DIR` tới thư mục chứa `zscir/`, `baseline/` và `config/`. Hoặc chạy `python tools/sync_notebook.py` sau mỗi lần thay module để cập nhật bản nhúng. Không chỉnh chuỗi nén thủ công.
+Để dùng phiên bản mã đã sửa, đặt `PROJECT_DIR` tới thư mục chứa `zscir/`, `baseline/` và `config/` hoặc đổi `REPO_URL` tới repo/nhánh mong muốn.
 
 ## Thứ tự chạy trên ảnh thật
 

@@ -1,8 +1,17 @@
 """CIRCO validation with the complete unlabeled COCO 2017 index."""
 
+import random
 from pathlib import Path
 
-from .data import Dataset, ImageSpec, expect_count, image_id, read_json, relative_path
+from .data import (
+    Dataset,
+    ImageSpec,
+    expect_count,
+    image_id,
+    read_json,
+    relative_path,
+    sample_smoke_queries,
+)
 
 
 def read(root: Path, mode: str, seed: int, strict: bool) -> Dataset:
@@ -36,4 +45,16 @@ def read(root: Path, mode: str, seed: int, strict: bool) -> Dataset:
             raise ValueError(f"Missing primary target in CIRCO ground truth for {qid}")
         labels[qid] = dict(targets=targets, members=[])
     queries.sort(key=lambda q: q["id"])
+    if mode == "smoke":
+        queries = sample_smoke_queries(queries, None, seed)
+        labels = {q["id"]: labels[q["id"]] for q in queries}
+        required = sorted(
+            {q["reference"] for q in queries}
+            | {t for lab in labels.values() for t in lab["targets"]}
+        )
+        extras = sorted(set(gallery) - set(required))
+        random.Random(seed).shuffle(extras)
+        keep = set(required) | set(extras[: max(0, 200 - len(required))])
+        gallery = {k: v for k, v in gallery.items() if k in keep}
+        return Dataset("circo", "smoke", queries, labels, gallery, {"circo": sorted(gallery)})
     return Dataset("circo", "val", queries, labels, gallery, {"circo": sorted(gallery)})
