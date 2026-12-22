@@ -13,7 +13,10 @@ from zscir.data import load_dataset, relative_path, validate_images
 
 NAMES = ("cirr", "circo", "fashioniq", "genecis")
 WISER = "aecb71b8cfd5a3d40027df2355e0cca9cfeeb022"
-COCO = "https://images.cocodataset.org/"
+# Path-style HTTPS avoids wildcard certificate mismatch on dotted S3 bucket names.
+COCO = "https://s3.amazonaws.com/images.cocodataset.org/"
+COCO_ALT = "https://images.cocodataset.org/"
+INDEX_SHA256 = "cb309a407afa544ebf011d2c856258dbd55b6ff899c3b97a11f66696c522601b"
 VG = "https://cs.stanford.edu/people/rak248/VG_100K_2/"
 SOURCES = {
     "cirr": "Cuberick-Orion/CIRR/2276fba2d2c53862c8ae79ea18e1f1ae03719f56",
@@ -43,29 +46,50 @@ INDEX = "annotations/image_info_unlabeled2017.json"
 
 def fetch(url, path):
     path.parent.mkdir(parents=True, exist_ok=True)
+    is_index = url in {host + "annotations/image_info_unlabeled2017.zip" for host in (COCO, COCO_ALT)}
     if path.is_file():
+        if is_index and file_hash(path) != INDEX_SHA256:
+            raise ValueError(f"SHA-256 không khớp. Hãy di chuyển file cache rồi thử lại: {path}")
         return path
     part = path.with_suffix(path.suffix + ".part")
-    subprocess.run(
-        [
-            "curl",
-            "-fL",
-            "--retry",
-            "4",
-            "--retry-delay",
-            "3",
-            "--connect-timeout",
-            "30",
-            "-C",
-            "-",
-            "-o",
-            str(part),
-            url,
-        ],
-        check=True,
-    )
-    part.replace(path)
-    return path
+    urls = [url]
+    if url.startswith(COCO):
+        urls.append(COCO_ALT + url[len(COCO) :])
+    for source in urls:
+        print("Downloading", source, flush=True)
+        result = subprocess.run(
+            [
+                "curl",
+                "--proto",
+                "=https",
+                "-fsSL",
+                "--retry",
+                "4",
+                "--retry-delay",
+                "3",
+                "--connect-timeout",
+                "30",
+                "-C",
+                "-",
+                "-o",
+                str(part),
+                source,
+            ],
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+        if result.returncode == 0:
+            if is_index and file_hash(part) != INDEX_SHA256:
+                raise ValueError(f"SHA-256 không khớp. Hãy di chuyển file tải dở rồi thử lại: {part}")
+            part.replace(path)
+            return path
+        detail = f"curl {result.returncode} ({source}): {result.stderr.strip()}"
+        if result.returncode == 60:
+            detail += " Kiểm tra chứng chỉ HTTPS, đồng hồ máy và CA của proxy."
+        if source == urls[-1] or result.returncode not in (6, 7, 22, 28, 35, 60):
+            raise RuntimeError(detail)
+        print(detail, flush=True)
 
 
 def metadata(name, root):
