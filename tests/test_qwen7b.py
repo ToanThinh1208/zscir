@@ -24,7 +24,12 @@ class Qwen7B(unittest.TestCase):
         self.assertEqual(self.cfg["vlm_model"], "Qwen/Qwen2.5-VL-7B-Instruct")
         self.assertEqual(self.cfg["vlm_revision"], "cc594898137f460bfe9f0759e9844b3ce807cfb5")
         book = read(PROJECT / "notebook/ZSCIR_Kaggle_Colab.ipynb")
-        self.assertEqual(len(book["cells"]), 7)
+        # Keep the original seven logged stages in order alongside the review cells.
+        cells = ["".join(cell["source"]) for cell in book["cells"] if cell["cell_type"] == "code"]
+        self.assertEqual(
+            [i for cell in cells for i in range(7) if f"with _logged({i}):" in cell], list(range(7))
+        )
+        self.assertTrue(any("def human_review(" in cell for cell in cells))
         cell0 = "".join(book["cells"][0]["source"])
         self.assertIn("https://github.com/ToanThinh1208/zscir", cell0)
         self.assertIn('"git", "clone"', cell0)

@@ -1,5 +1,7 @@
 # ZS-CIR với Qwen2.5-VL-7B-Instruct
 
+**Human Evaluation** · Năm notebook mặc định bật `HUMAN_EVAL = True` cho smoke và full. Giữ Output riêng tư. [Cách phát phiếu, lưu ZIP điều phối và tiếp tục trên CPU](docs/human-notebooks.md).
+
 Xem [hướng dẫn chạy repo tác giả và chấm lại cùng Ours](docs/AUTHORS.md).
 Dự án triển khai `Ke_hoach_chay_ZSCIR_v3.docx` và `Proposal_ZSCIR_v3.docx`. Mục tiêu chính là so sánh P chọn theo khả năng phục hồi và mất thuộc tính với B4 chọn theo độ rộng khoảng thắng. Hai phương pháp dùng chung mô tả, phản hồi, bộ xác minh và luật nhận. Cách chia bảy bước, khóa dữ liệu, chạy tiếp và tách đo trực tiếp tham khảo [voi-defer tại fb932346b00b](https://github.com/ToanThinh1208/voi-defer/tree/fb932346b00b).
 
