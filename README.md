@@ -116,3 +116,5 @@ Mỗi lô mặc định 25 truy vấn. Chạy lại cùng cấu hình sau gián 
 Checkpoint OpenCLIP ViT-B/32 laion2b_s34b_b79k và Qwen2.5-VL-7B-Instruct được ghim trong [default.json](config/default.json). Batch CLIP 32, VLM NF4 với FP16, tối đa 384 token sinh. Duyệt thủ công ngữ nghĩa của cặp đúng/sai trên dev vì kiểm tra cấu trúc JSON và đoạn trích không đảm bảo cặp đối lập đúng nghĩa. Nếu điều kiện không có cặp hợp lệ, giữ điều kiện để xác minh. Khi D rỗng dùng B4 trên đường bao. Riêng P-out không có độ rộng nên quay về B2 khi cần phân biệt nhiều ứng viên mà thiếu bằng chứng. Mọi lỗi có phương án dự phòng vẫn được tính trong mẫu số.
 
 **Trạng thái bàn giao** · Đã chạy [Qwen2.5-VL-7B thật trên CPU](docs/qwen7b-cpu-check.json) bằng llama.cpp Q4_K_M với bộ chiếu Q8_0. Mô hình đã mô tả ảnh hai con mèo, trích yêu cầu đổi màu nền, viết lại với 4 ảnh và xác minh c1 là pass với 2 ảnh. Cả 56 kiểm thử tự động đã qua. Đã chạy demo và kiểm tra metadata bốn bộ. Máy thử không có CUDA nên chưa đo NF4 trên T4, chưa chạy benchmark ảnh thật và chưa có kết luận H1–H3.
+
+[Xem bảng benchmark, xuất Excel và mở lại ZIP trên CPU](docs/benchmark.md)
