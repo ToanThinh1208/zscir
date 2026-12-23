@@ -1,0 +1,5 @@
+dataset,split,queries,gallery,unique_files,references,repeated_pairs,empty_text,multi_target,images_checked
+cirr,val,4181,2297,2297,2165,6,0,0,True
+circo,val,220,123403,123403,220,0,0,191,True
+fashioniq,val,6016,15415,15415,4315,13,0,0,True
+genecis,val,8032,34083,26673,3889,2008,0,0,True

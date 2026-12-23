@@ -1,0 +1,14 @@
+{
+  "train": {
+    "gallery": 16939,
+    "images_sha256": "73aeb82deb0f00d6ca60bd34a31d048108a1b011df757bb2f0ff6a0232b8c3fd",
+    "queries_checked": 10,
+    "query_ids_sha256": "b4ab055e62540835522ca67230a714404d55155e92da7290a097b7af75c9074d"
+  },
+  "val": {
+    "gallery": 2297,
+    "images_sha256": "d1caba4efcfcdc7d517b6951a3a48cc1da642d2ebf80dbdc1b880cd8c27c352d",
+    "queries_checked": 4181,
+    "query_ids_sha256": "9c235ca7e5957bd5513143f7e90463c576fb1322286e671e7cd424fdb7d10b49"
+  }
+}

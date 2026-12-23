@@ -1,0 +1,4 @@
+group,queries,references,mean_words,mean_targets,min_candidates,max_candidates
+dress,2017,1331,11.530986613782845,1.0,3816,3816
+shirt,2038,1541,11.478410206084396,1.0,6345,6345
+toptee,1961,1454,12.123916369199389,1.0,5372,5372
