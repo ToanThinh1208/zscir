@@ -62,5 +62,9 @@ class NotebookTest(unittest.TestCase):
             self.assertIn(f"DATASET = '{dataset}'", code)
             self.assertIn(f"if DATASET != '{dataset}':", code)
             self.assertIn("pilot_run=None", code)
+            self.assertIn("MAX_SESSION_HOURS", code)
+            self.assertIn("STOPPED_FOR_RESUME", code)
+            self.assertIn("live_max_queries=120", code)
+            self.assertIn("core_only=True", code)
             for token in forbidden:
                 self.assertNotIn(token, code, f"{filename} still references {token}")

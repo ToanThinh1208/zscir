@@ -41,8 +41,10 @@ def _gpu():
 class Models:
     """Lazy OpenCLIP and Qwen2.5-VL, with no per-query result cache."""
 
-    def __init__(self, cfg: dict, prompts: dict):
+    def __init__(self, cfg: dict, prompts: dict, *, device: int = 0):
         self.cfg, self.prompts = dict(cfg), dict(prompts)
+        self.device_index = int(device)
+        self.device = f"cuda:{self.device_index}"
         for key in ("clip_revision", "vlm_revision"):
             if not re.fullmatch("[0-9a-f]{40}", cfg[key]):
                 raise ValueError(f"{key} must pin a full commit id")
@@ -108,7 +110,7 @@ class Models:
         model, _, transform = open_clip.create_model_and_transforms(
             cfg["clip_model"],
             pretrained=checkpoint,
-            device=_DEVICE,
+            device=self.device,
             image_mean=tag["mean"],
             image_std=tag["std"],
             image_interpolation=tag["interpolation"],
@@ -119,7 +121,7 @@ class Models:
         self._preprocess = transform
         self._tokenize = open_clip.get_tokenizer(cfg["clip_model"])
         self._clip = model.eval().requires_grad_(False)
-        torch.cuda.synchronize(_DEVICE)
+        torch.cuda.synchronize(self.device)
         self.load_seconds["clip"] = perf_counter() - start
 
     def _load_vlm(self):
@@ -150,7 +152,7 @@ class Models:
             low_cpu_mem_usage=True,
             dtype=torch.float16,
             quantization_config=quant,
-            device_map={"": 0},
+            device_map={"": self.device_index},
             attn_implementation="sdpa",
         ).eval()
         if not getattr(model, "is_loaded_in_4bit", False):
@@ -160,7 +162,7 @@ class Models:
             if text_config.hidden_size != 3584 or text_config.num_hidden_layers != 28:
                 raise RuntimeError("Loaded checkpoint does not match Qwen2.5-VL-7B")
         self._vlm = model
-        torch.cuda.synchronize(_DEVICE)
+        torch.cuda.synchronize(self.device)
         self.load_seconds["vlm"] = perf_counter() - start
 
     def _encode(self, items, kind):
@@ -180,9 +182,9 @@ class Models:
                 self.stats["clip_batches"] += 1
                 if kind == "image":
                     pixels = torch.stack([self._preprocess(im) for im in batch])
-                    features = self._clip.encode_image(pixels.to(_DEVICE))
+                    features = self._clip.encode_image(pixels.to(self.device))
                 else:
-                    features = self._clip.encode_text(self._tokenize(batch).to(_DEVICE))
+                    features = self._clip.encode_text(self._tokenize(batch).to(self.device))
                 rows.append(_unit_rows(features.float().cpu().numpy()))
         return np.concatenate(rows, axis=0)
 
@@ -235,7 +237,7 @@ class Models:
             self.stats["image_tokens"] += image_tokens
             self.stats["text_tokens_in"] += length - image_tokens
             output = self._vlm.generate(
-                **inputs.to(_DEVICE),
+                **inputs.to(self.device),
                 max_new_tokens=self.cfg["max_new_tokens"],
                 do_sample=False,
                 num_beams=1,

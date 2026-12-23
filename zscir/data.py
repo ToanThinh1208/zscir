@@ -6,7 +6,9 @@ import csv
 import hashlib
 import io
 import json
+import os
 import random
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -167,19 +169,29 @@ def load_dataset(
 
 def validate_images(dataset: Dataset, missing_path: Path) -> str:
     """Decode every image and fingerprint the content and crop, independent of mount path."""
-    digest = hashlib.sha256()
-    errors = []
-    for iid in sorted(dataset.gallery):
-        spec = dataset.gallery[iid]
+    items = sorted(dataset.gallery.items())
+
+    def _check_one(item):
+        iid, spec = item
         try:
             raw = spec.path.read_bytes()
             with Image.open(io.BytesIO(raw)) as image:
                 with spec._decode(image) as decoded:
                     decoded.load()
-            stamp = (iid, spec.crop, hashlib.sha256(raw).hexdigest())
-            digest.update(json.dumps(stamp, separators=(",", ":")).encode() + b"\n")
+            return iid, spec.crop, hashlib.sha256(raw).hexdigest(), None
         except (OSError, ValueError, Image.DecompressionBombError, SyntaxError) as exc:
-            errors.append((iid, str(spec.path), str(exc)))
+            return iid, str(spec.path), None, str(exc)
+
+    digest = hashlib.sha256()
+    errors = []
+    workers = min(8, max(2, os.cpu_count() or 2))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for iid, second, sha, err in executor.map(_check_one, items):
+            if err is not None:
+                errors.append((iid, second, err))
+            else:
+                stamp = (iid, second, sha)
+                digest.update(json.dumps(stamp, separators=(",", ":")).encode() + b"\n")
     missing_path = Path(missing_path)
     missing_path.parent.mkdir(parents=True, exist_ok=True)
     with missing_path.open("w", newline="", encoding="utf-8") as file:

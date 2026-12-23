@@ -8,6 +8,7 @@ import platform
 import random
 import shutil
 import sys
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +18,7 @@ import numpy as np
 
 from baseline.rankers import selector_selftest
 
-from . import cost, data, demo, human, reports
+from . import cost, data, demo, human, parallel, reports
 from .common import (
     PROJECT,
     atomic,
@@ -49,6 +50,10 @@ LOCK = [
 ]
 
 
+class SessionTimeLimit(RuntimeError):
+    """Raised cleanly when a session approaches its wall-clock deadline."""
+
+
 @dataclass
 class Context:
     root: Path
@@ -60,6 +65,8 @@ class Context:
     model: object = None
     vectors: object = None
     lookup: dict | None = None
+    live_max_queries: int | None = None
+    deadline: float | None = None
 
     def image(self, name):
         return demo.picture(name) if self.cfg["mode"] == "demo" else self.data.gallery[name].open()
@@ -92,6 +99,9 @@ def setup_run(
     run_dir=None,
     extended=False,
     config_dir=None,
+    live_max_queries=None,
+    max_session_hours=None,
+    session_start=None,
 ):
     if mode in ("review", "posthoc"):
         if not run_dir or measure_live:
@@ -215,7 +225,20 @@ def setup_run(
             raise ValueError("Runtime or source changed. Use a separate output directory.")
     else:
         save(prov, provenance)
-    return Context(root, cfg, Path(data_dir) if data_dir else None, measure_live, core_only)
+    deadline = (
+        (session_start if session_start is not None else time.time()) + max_session_hours * 3600.0
+        if max_session_hours is not None and max_session_hours > 0
+        else None
+    )
+    return Context(
+        root,
+        cfg,
+        Path(data_dir) if data_dir else None,
+        measure_live,
+        core_only,
+        live_max_queries=live_max_queries,
+        deadline=deadline,
+    )
 
 
 def lock_data(ctx):
@@ -276,6 +299,17 @@ def lock_data(ctx):
     return len(ds.queries)
 
 
+def _check_deadline(ctx, label):
+    if ctx.deadline is not None and time.time() >= ctx.deadline:
+        raise SessionTimeLimit(f"Reached session time limit before {label}")
+
+
+def _use_multi_gpu(ctx):
+    if ctx.cfg["mode"] == "demo" or isinstance(ctx.model, demo.DemoModels):
+        return [0]
+    return parallel.gpu_indices()
+
+
 def _index(ctx):
     cfg, folder = ctx.cfg, ctx.root / "index"
     key = cfg["keys"]["index"]
@@ -287,13 +321,38 @@ def _index(ctx):
             save(cache / files[0], ids)
             start = perf_counter()
             batch = cfg["model"]["clip_batch"]
-            blocks = []
-            for offset in range(0, len(ids), batch):
-                blocks.append(
-                    ctx.model.encode_images([ctx.image(i) for i in ids[offset : offset + batch]])
+            gpus = _use_multi_gpu(ctx)
+            if len(gpus) > 1 and len(ids) >= 2 * batch:
+                ctx.model = None
+                parallel.run_workers(
+                    "index",
+                    ctx.root,
+                    ctx.source,
+                    ids,
+                    gpus,
+                    extra_args=["--cache-dir", str(cache)],
+                    contiguous=True,
                 )
-            with atomic(cache / files[1], binary=True) as f:
-                np.save(f, np.concatenate(blocks))
+                parts = [cache / f"part_{r}.npy" for r in range(len(gpus))]
+                blocks = [np.load(p, allow_pickle=False) for p in parts]
+                with atomic(cache / files[1], binary=True) as f:
+                    np.save(f, np.concatenate(blocks))
+                for p in parts:
+                    p.unlink(missing_ok=True)
+            else:
+                if ctx.model is None:
+                    ctx.model = (
+                        demo.DemoModels()
+                        if cfg["mode"] == "demo"
+                        else Models(cfg["model"], cfg["prompts"])
+                    )
+                blocks = []
+                for offset in range(0, len(ids), batch):
+                    blocks.append(
+                        ctx.model.encode_images([ctx.image(i) for i in ids[offset : offset + batch]])
+                    )
+                with atomic(cache / files[1], binary=True) as f:
+                    np.save(f, np.concatenate(blocks))
             seal(cache, "index.json", files, key=key, seconds=perf_counter() - start)
         for name in files + ["index.json"]:
             with atomic(folder / name, binary=True) as out, (cache / name).open("rb") as src:
@@ -324,38 +383,68 @@ def _evidence_key(ctx, batch):
     )
 
 
+def _run_evidence_shard(ctx, name, batch):
+    cfg = ctx.cfg
+    folder = ctx.root / "shards" / name
+    key = _evidence_key(ctx, batch)
+    if valid(folder, "shard_done.json", files=EVIDENCE, **key):
+        return
+    if cfg["mode"] != "demo":
+        ctx.model.load()  # configuration/load failures are fatal, never retrieval fallbacks
+    ctx.model.reset_stats()
+    evidence, arrays = [], {}
+    for j, q in enumerate(batch):
+        start = perf_counter()
+        s = ctx.session(q)
+        s.initial()
+        s.rewrite()
+        if "P-noFB" in cfg["methods"]:
+            s.rewrite(nofb=True)
+        evidence.append(dict(s.evidence, seconds=perf_counter() - start, stages=s.stats))
+        arrays.update({f"{j}_{k}": v for k, v in s.scores.items()})
+    with atomic(folder / "scores.npz", binary=True) as f:
+        np.savez(f, **arrays)
+    save_lines(folder / "queries.jsonl", evidence)
+    if [i["id"] for i in lines(folder / "queries.jsonl")] != key["ids"]:
+        raise ValueError("Incomplete evidence")
+    seal(folder, "shard_done.json", EVIDENCE, **key, stats=ctx.model.stats)
+    print(f"Evidence {name} · {len(evidence)}", flush=True)
+
+
 def build_evidence(ctx):
     cfg = ctx.cfg
     _require(ctx.root / "lock", "locked.json", files=LOCK)
     if ctx.model is None:
         ctx.model = demo.DemoModels() if cfg["mode"] == "demo" else Models(cfg["model"], cfg["prompts"])
     _index(ctx)
-    gaps = []
-    for name, batch in _chunks(ctx):
-        folder = ctx.root / "shards" / name
-        key = _evidence_key(ctx, batch)
-        if not valid(folder, "shard_done.json", files=EVIDENCE, **key):
-            if cfg["mode"] != "demo":
-                ctx.model.load()  # configuration/load failures are fatal, never retrieval fallbacks
-            ctx.model.reset_stats()
-            evidence, arrays = [], {}
-            for j, q in enumerate(batch):
-                start = perf_counter()
-                s = ctx.session(q)
-                s.initial()
-                s.rewrite()
-                if "P-noFB" in cfg["methods"]:
-                    s.rewrite(nofb=True)
-                evidence.append(dict(s.evidence, seconds=perf_counter() - start, stages=s.stats))
-                arrays.update({f"{j}_{k}": v for k, v in s.scores.items()})
-            with atomic(folder / "scores.npz", binary=True) as f:
-                np.savez(f, **arrays)
-            save_lines(folder / "queries.jsonl", evidence)
-            if [i["id"] for i in lines(folder / "queries.jsonl")] != key["ids"]:
-                raise ValueError("Incomplete evidence")
-            seal(folder, "shard_done.json", EVIDENCE, **key, stats=ctx.model.stats)
-            print(f"Evidence {name} · {len(evidence)}", flush=True)
-        gaps.extend(r["gap"] for r in lines(folder / "queries.jsonl"))
+    chunks = list(_chunks(ctx))
+    pending = [
+        (name, batch)
+        for name, batch in chunks
+        if not valid(ctx.root / "shards" / name, "shard_done.json", files=EVIDENCE, **_evidence_key(ctx, batch))
+    ]
+    gpus = _use_multi_gpu(ctx)
+    if pending and len(gpus) > 1:
+        ctx.model = None
+        timed_out = parallel.run_workers(
+            "evidence",
+            ctx.root,
+            ctx.source,
+            [name for name, _ in pending],
+            gpus,
+            deadline=ctx.deadline,
+        )
+        if timed_out:
+            raise SessionTimeLimit("Reached session time limit during build_evidence")
+    else:
+        if pending and ctx.model is None:
+            ctx.model = (
+                demo.DemoModels() if cfg["mode"] == "demo" else Models(cfg["model"], cfg["prompts"])
+            )
+        for name, batch in pending:
+            _check_deadline(ctx, f"evidence:{name}")
+            _run_evidence_shard(ctx, name, batch)
+    gaps = [r["gap"] for name, _ in chunks for r in lines(ctx.root / "shards" / name / "queries.jsonl")]
     if cfg["mode"] in ("dev", "smoke", "demo") or (
         cfg["mode"] == "full" and cfg["previous"] is None
     ):
@@ -432,31 +521,67 @@ def _replay_key(ctx, batch, source):
     )
 
 
+def _run_replay_shard(ctx, name, batch, skips):
+    root = ctx.root
+    src, folder = root / "shards" / name, root / "replay" / name
+    key = _replay_key(ctx, batch, src)
+    if valid(folder, "shard_done.json", files=OUTPUTS, **key):
+        return
+    if ctx.cfg["mode"] != "demo":
+        ctx.model.load()
+    start = perf_counter()
+    _replay_batch(ctx, batch, src, folder, skips)
+    if sum(1 for _ in lines(folder / "predictions.jsonl")) != key["n"]:
+        raise ValueError("Incomplete predictions")
+    seal(
+        folder,
+        "shard_done.json",
+        OUTPUTS,
+        **key,
+        stats=ctx.model.stats,
+        seconds=perf_counter() - start,
+    )
+    print(f"Replay {name} · {key['n']}", flush=True)
+
+
 def run_methods(ctx):
     root = ctx.root
     _require(root / "index", "index.json", key=ctx.cfg["keys"]["index"])
     skips = _skip_sets(ctx)
-    predictions, candidates, verdicts, files = [], [], [], []
-    for name, batch in _chunks(ctx):
+    chunks = list(_chunks(ctx))
+    pending = []
+    for name, batch in chunks:
         src, folder = root / "shards" / name, root / "replay" / name
         _require(src, "shard_done.json", files=EVIDENCE, **_evidence_key(ctx, batch))
         key = _replay_key(ctx, batch, src)
         if not valid(folder, "shard_done.json", files=OUTPUTS, **key):
-            if ctx.cfg["mode"] != "demo":
-                ctx.model.load()
-            start = perf_counter()
-            _replay_batch(ctx, batch, src, folder, skips)
-            if sum(1 for _ in lines(folder / "predictions.jsonl")) != key["n"]:
-                raise ValueError("Incomplete predictions")
-            seal(
-                folder,
-                "shard_done.json",
-                OUTPUTS,
-                **key,
-                stats=ctx.model.stats,
-                seconds=perf_counter() - start,
+            pending.append((name, batch))
+    gpus = _use_multi_gpu(ctx)
+    if pending and len(gpus) > 1:
+        ctx.model = None
+        timed_out = parallel.run_workers(
+            "replay",
+            ctx.root,
+            ctx.source,
+            [name for name, _ in pending],
+            gpus,
+            deadline=ctx.deadline,
+        )
+        if timed_out:
+            raise SessionTimeLimit("Reached session time limit during run_methods")
+    else:
+        if pending and ctx.model is None:
+            ctx.model = (
+                demo.DemoModels()
+                if ctx.cfg["mode"] == "demo"
+                else Models(ctx.cfg["model"], ctx.cfg["prompts"])
             )
-            print(f"Replay {name} · {key['n']}", flush=True)
+        for name, batch in pending:
+            _check_deadline(ctx, f"replay:{name}")
+            _run_replay_shard(ctx, name, batch, skips)
+    predictions, candidates, verdicts, files = [], [], [], []
+    for name, _ in chunks:
+        folder = root / "replay" / name
         predictions.extend(lines(folder / "predictions.jsonl"))
         candidates.extend(lines(folder / "candidates.jsonl"))
         verdicts.extend(lines(folder / "verdicts.jsonl"))
@@ -588,6 +713,12 @@ def evaluate(ctx):
     _checked(ctx)
     root = ctx.root
     if ctx.live:
+        if ctx.model is None:
+            ctx.model = (
+                demo.DemoModels()
+                if ctx.cfg["mode"] == "demo"
+                else Models(ctx.cfg["model"], ctx.cfg["prompts"])
+            )
         cost.measure(ctx, _skip_sets(ctx))
     rows = _join(ctx)
     save_lines(root / "replay/scored.jsonl", rows)
