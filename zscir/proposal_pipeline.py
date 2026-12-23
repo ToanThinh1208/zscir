@@ -143,7 +143,7 @@ def setup_run(
     )
     protocol = digest(cfg)
     thresholds, previous = None, None
-    if mode in ("pilot", "full"):
+    if mode == "pilot" or (mode == "full" and pilot_run is not None):
         parent = dev_run if mode == "pilot" else pilot_run
         stage = "dev" if mode == "pilot" else "pilot"
         if not parent:
@@ -356,7 +356,9 @@ def build_evidence(ctx):
             seal(folder, "shard_done.json", EVIDENCE, **key, stats=ctx.model.stats)
             print(f"Evidence {name} · {len(evidence)}", flush=True)
         gaps.extend(r["gap"] for r in lines(folder / "queries.jsonl"))
-    if cfg["mode"] in ("dev", "smoke", "demo"):
+    if cfg["mode"] in ("dev", "smoke", "demo") or (
+        cfg["mode"] == "full" and cfg["previous"] is None
+    ):
         values = np.quantile(gaps, [0.25, 0.5, 0.75]).tolist()
         if cfg["thresholds"] and cfg["thresholds"] != values:
             raise ValueError("Recomputed thresholds differ from the locked values")

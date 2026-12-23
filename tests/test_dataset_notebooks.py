@@ -47,3 +47,20 @@ class NotebookTest(unittest.TestCase):
             self.assertEqual(len(list(root.rglob("*.png"))), 1)
             with self.assertRaises(ValueError):
                 unpack_zip(root / "a.zip", root, lambda f: "../escape")
+
+    def test_single_dataset_notebooks_are_standalone(self):
+        expected = {
+            "CIRCO.ipynb": "circo",
+            "CIRR.ipynb": "cirr",
+            "FashionIQ.ipynb": "fashioniq",
+            "GeneCIS.ipynb": "genecis",
+        }
+        forbidden = ("CIRR_SOURCE", "CIRR_DATA_DIR", "PILOT_RUN", "_ensure_stage")
+        for filename, dataset in expected.items():
+            book = json.loads((PROJECT / "notebook" / filename).read_text(encoding="utf8"))
+            code = "\n".join("".join(c["source"]) for c in book["cells"] if c["cell_type"] == "code")
+            self.assertIn(f"DATASET = '{dataset}'", code)
+            self.assertIn(f"if DATASET != '{dataset}':", code)
+            self.assertIn("pilot_run=None", code)
+            for token in forbidden:
+                self.assertNotIn(token, code, f"{filename} still references {token}")
