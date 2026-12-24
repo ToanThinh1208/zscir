@@ -96,6 +96,10 @@ class SelectorTest(unittest.TestCase):
             first = selector.preference(scores, method)[0]
             self.assertEqual(first["id"], "X" if method == "P-W" else "Y")
         self.assertIsNone(selector.score_intervals(rows, "A", {})[0]["U"])
+        missing_a = selector.score_intervals(rows, "A", {"X": [1, 0.25], "Y": [1, 0.25]})
+        self.assertTrue(all(r["G"] is None and r["L"] is None and r["U"] is None for r in missing_a))
+        missing_item = selector.score_intervals(rows, "A", {"A": [0.5, 0.75], "X": [1, 0.25]})
+        self.assertTrue(all(r["G"] is None and r["L"] is None and r["U"] is None for r in missing_item))
 
     def test_count_only_can_lose_an_attribute(self):
         labels = {

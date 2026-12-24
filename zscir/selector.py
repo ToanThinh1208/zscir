@@ -23,7 +23,12 @@ def score_intervals(intervals, A, probabilities, *, beta=1.0, gamma=0.05, method
     """
     if not intervals:
         return []
-    if not probabilities or len(probabilities[A]) == 0:
+    if (
+        not probabilities
+        or A not in probabilities
+        or len(probabilities[A]) == 0
+        or any(r["id"] not in probabilities for r in intervals)
+    ):
         return [dict(row, G=None, L=None, U=None) for row in intervals]
     p = np.asarray([probabilities[A], *(probabilities[r["id"]] for r in intervals)], dtype=np.float64)
     if p.ndim != 2 or not np.all((p >= 0) & (p <= 1)):

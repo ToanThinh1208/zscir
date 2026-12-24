@@ -8,7 +8,7 @@ import unittest
 import numpy as np
 
 from baseline import clip_slerp, rankers
-from zscir import path, selector
+from zscir import engine, path, selector
 from zscir import proposal_pipeline as pipeline
 from zscir.metrics import metrics
 
@@ -119,6 +119,31 @@ class V40PillarsTests(unittest.TestCase):
                 self.assertEqual(res["top"], res["ranking"][0])
                 self.assertEqual(res["calls"], ctx.model.stats["calls"], m)
                 self.assertEqual(res["images"], ctx.model.stats["images"], m)
+
+    def test_candidate_record_handles_missing_A_in_probs(self):
+        query = {"id": "q1", "reference": "ref", "instruction": "change color", "group": "circo"}
+        pool = ["ref", "132007", "M1", "other_v4_A"]
+        vectors = np.eye(len(pool), dtype=np.float32)
+        lookup = {name: idx for idx, name in enumerate(pool)}
+        session = engine.QuerySession(
+            {"beta": 1.0, "gamma": 0.05},
+            object(),
+            query,
+            pool,
+            vectors,
+            lookup,
+            lambda _: None,
+        )
+        session.evidence = {
+            "id": "q1",
+            "A": "132007",
+            "intervals": [{"id": "M1", "left": 0.2, "right": 0.8, "width": 0.6}],
+        }
+        session.probs = {"M1": [0.8], "other_v4_A": [0.6]}
+        rec = session.candidate_record()
+        self.assertIsNone(rec["intervals"][0]["G"])
+        self.assertIsNone(rec["intervals"][0]["L"])
+        self.assertIsNone(rec["intervals"][0]["U"])
 
 
 if __name__ == "__main__":

@@ -328,7 +328,11 @@ class QuerySession:
         record["p"] = self.probs
         for item in [record] + ([record["nofb"]] if "nofb" in record else []):
             intervals = item["intervals"]
-            p = self.probs if all(r["id"] in self.probs for r in intervals) else {}
+            p = (
+                self.probs
+                if record["A"] in self.probs and all(r["id"] in self.probs for r in intervals)
+                else {}
+            )
             item["intervals"] = selector.score_intervals(
                 intervals, record["A"], p, beta=self.cfg["beta"], gamma=self.cfg["gamma"]
             )
