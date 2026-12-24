@@ -96,11 +96,6 @@ class DemoModels:
                     c["id"]: "fail" if c["id"] == failed else "pass" for c in fields["conditions"]
                 }
             }
-        elif task == "rerank_grid":
-            count = int(fields["count"])
-            order = list(range(1, count + 1))
-            scores = {str(i): round(10.0 - 0.5 * (i - 1), 2) for i in order}
-            obj = dict(ranking=order, scores=scores)
         elif task == "gmixer":
             obj = dict(description="rewrite " + ref, include=["a bag"], exclude=["a black hat"])
         else:

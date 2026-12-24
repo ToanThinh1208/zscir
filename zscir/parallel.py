@@ -47,6 +47,7 @@ def gpu_indices() -> list[int]:
 def _worker_env(gpu_id: int) -> dict[str, str]:
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     project_str = str(PROJECT)
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{project_str}{os.pathsep}{existing}" if existing else project_str

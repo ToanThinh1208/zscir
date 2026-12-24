@@ -201,27 +201,48 @@ class SchemaV32Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             schema.parse_verdict('{"verdicts":{"c1":"pass"}}', conds)
 
-    def test_parse_grid_rerank_variants(self):
-        # Full ranking + scores with prose, "#k" key, and out-of-range clamp
-        raw = 'Rank: {"ranking":[3,1],"scores":{"#3":12.5,"tile 1":7.5,"2":3.0,"99":5}}'
-        order, scores = schema.parse_grid_rerank(raw, 4)
-        self.assertEqual(order, [3, 1, 2, 4])
-        self.assertEqual(scores[3], 10.0)
-        self.assertEqual(scores[1], 7.5)
-        self.assertEqual(scores[2], 3.0)
-        self.assertGreaterEqual(scores[4], 0.0)
-        # Ranking-only auto-fills scores
-        r_only, s_only = schema.parse_grid_rerank('{"ranking":[2,1]}', 3)
-        self.assertEqual(r_only, [2, 1, 3])
-        self.assertGreater(s_only[2], s_only[1])
-        self.assertGreater(s_only[1], s_only[3])
-        # Scores-only builds ranking by descending score
-        r_sc, _ = schema.parse_grid_rerank('{"scores":{"1":2,"2":9,"3":6}}', 3)
-        self.assertEqual(r_sc, [2, 3, 1])
-        # Rejects empty/invalid
-        for bad in ('{}', '{"ranking":[99],"scores":{"0":5}}', 'not json'):
-            with self.assertRaises(ValueError):
-                schema.parse_grid_rerank(bad, 3)
+    def test_attribute_null_defaults_and_conditions_only_fallbacks(self):
+        raw = json.dumps(
+            {
+                "q0": "A black dog in the snow.",
+                "conditions": [
+                    {
+                        "id": "c1",
+                        "object": "snow",
+                        "attribute": None,
+                        "role": "add",
+                        "evidence": "snow",
+                    },
+                    {
+                        "id": "c2",
+                        "object": "cars",
+                        "attribute": "   ",
+                        "role": "remove",
+                        "evidence": "no cars",
+                    },
+                ],
+            }
+        )
+        _, conds, diag = schema.parse_initial_detailed(raw, "has a black dog, snow, and no cars")
+        self.assertEqual([c["attribute"] for c in conds], ["present", "absent"])
+        self.assertEqual(diag["dropped_fields"], 0)
+
+        # Single condition dict and "requirements" list fallback in parse_conditions_only
+        single_raw = json.dumps(
+            {"id": "c1", "object": "snow", "role": "add", "evidence": "snow"}
+        )
+        s_conds, s_diag = schema.parse_conditions_only(single_raw, "has snow")
+        self.assertEqual(len(s_conds), 1)
+        self.assertEqual(s_conds[0]["attribute"], "present")
+        self.assertFalse(s_diag["missing_conditions_list"])
+
+        req_raw = json.dumps(
+            {"requirements": [{"object": "cars", "role": "remove", "evidence": "no cars"}]}
+        )
+        r_conds, r_diag = schema.parse_conditions_only(req_raw, "no cars")
+        self.assertEqual(len(r_conds), 1)
+        self.assertEqual(r_conds[0]["attribute"], "absent")
+        self.assertFalse(r_diag["missing_conditions_list"])
 
     def test_circo_subjectless_evidence_grounding(self):
         cases = [

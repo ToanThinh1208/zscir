@@ -8,7 +8,7 @@ import numpy as np
 
 from baseline import clip_slerp, rankers, reference
 
-from . import montage, path, schema, selector
+from . import path, schema, selector
 from .common import digest
 
 
@@ -40,7 +40,7 @@ class QuerySession:
         self.scores = {}
         self.verdicts, self.probs = {}, {}
         self.pairs = None
-        self.role_cache, self.role_specs, self.grid_reranks = {}, None, {}
+        self.role_cache, self.role_specs = {}, None
         self.errors = {}
         self.error_details = {}
 
@@ -328,33 +328,6 @@ class QuerySession:
         self.add_time("attribute_seconds", start)
         return {i: self.role_cache[i] for i in names if i in self.role_cache}
 
-    def rerank_grid(self, names):
-        key = tuple(names)
-        if key not in self.grid_reranks:
-            start = perf_counter()
-            conditions = self.evidence.get("conditions") or []
-            compact_conds = [
-                {k: c[k] for k in ("id", "object", "attribute", "role", "evidence") if k in c}
-                for c in conditions
-            ]
-            try:
-                grid_im = montage.build_candidate_grid([self.open(i) for i in names])
-                raw = self.model.generate(
-                    "rerank_grid",
-                    [self.ref, grid_im],
-                    instruction=self.query["instruction"],
-                    conditions=compact_conds,
-                    count=len(names),
-                )
-                parsed = schema.parse_grid_rerank(raw, len(names))
-            except (ValueError, RuntimeError) as exc:
-                self.errors["rerank_grid"] = type(exc).__name__
-                self.error_details["rerank_grid"] = {"message": str(exc)[:200]}
-                parsed = None
-            self.grid_reranks[key] = parsed
-            self.add_time("verification_seconds", start)
-        return self.grid_reranks[key]
-
     def verify(self, name):
         if name not in self.verdicts:
             start = perf_counter()
@@ -426,7 +399,6 @@ class QuerySession:
                 drift_cos=item.get("drift_cos", 1.0),
                 v4_cfg=self.cfg.get("v4"),
                 role_scores=self.role_scores,
-                rerank_grid=self.rerank_grid,
             )
         self.add_time("ranking_inclusive_seconds", start)
         result["skip"] = result["reason"] == "skip"

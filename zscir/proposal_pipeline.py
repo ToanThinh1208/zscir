@@ -383,6 +383,14 @@ def _evidence_key(ctx, batch):
     )
 
 
+def _clear_cuda_cache() -> None:
+    if "torch" in sys.modules:
+        try:
+            sys.modules["torch"].cuda.empty_cache()
+        except Exception:
+            pass
+
+
 def _run_evidence_shard(ctx, name, batch):
     cfg = ctx.cfg
     folder = ctx.root / "shards" / name
@@ -408,6 +416,7 @@ def _run_evidence_shard(ctx, name, batch):
     if [i["id"] for i in lines(folder / "queries.jsonl")] != key["ids"]:
         raise ValueError("Incomplete evidence")
     seal(folder, "shard_done.json", EVIDENCE, **key, stats=ctx.model.stats)
+    _clear_cuda_cache()
     print(f"Evidence {name} · {len(evidence)}", flush=True)
 
 
@@ -541,6 +550,7 @@ def _run_replay_shard(ctx, name, batch, skips):
         stats=ctx.model.stats,
         seconds=perf_counter() - start,
     )
+    _clear_cuda_cache()
     print(f"Replay {name} · {key['n']}", flush=True)
 
 

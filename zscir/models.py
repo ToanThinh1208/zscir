@@ -17,7 +17,6 @@ _TASKS = {
     "rewrite": (4, {"instruction", "q0", "conditions"}),
     "nofb": (1, {"instruction", "q0", "conditions"}),
     "verify": (2, {"instruction", "conditions"}),
-    "rerank_grid": (2, {"instruction", "conditions", "count"}),
     "caption": (1, set()),
     "edit": (0, {"instruction", "caption"}),
     "gmixer": (1, {"instruction"}),
@@ -184,11 +183,15 @@ class Models:
                 batch = items[start : start + width]
                 self.stats["clip_batches"] += 1
                 if kind == "image":
-                    pixels = torch.stack([self._preprocess(im) for im in batch])
-                    features = self._clip.encode_image(pixels.to(self.device))
+                    batch_tensor = torch.stack([self._preprocess(im) for im in batch]).to(self.device)
+                    features = self._clip.encode_image(batch_tensor)
                 else:
-                    features = self._clip.encode_text(self._tokenize(batch).to(self.device))
-                rows.append(_unit_rows(features.float().cpu().numpy()))
+                    batch_tensor = self._tokenize(batch).to(self.device)
+                    features = self._clip.encode_text(batch_tensor)
+                try:
+                    rows.append(_unit_rows(features.float().cpu().numpy()))
+                finally:
+                    del features, batch_tensor
         return np.concatenate(rows, axis=0)
 
     def encode_images(self, images: list) -> np.ndarray:
@@ -239,17 +242,23 @@ class Models:
             self.stats["tokens_in"] += length
             self.stats["image_tokens"] += image_tokens
             self.stats["text_tokens_in"] += length - image_tokens
-            output = self._vlm.generate(
-                **inputs.to(self.device),
-                max_new_tokens=self.cfg["max_new_tokens"],
-                do_sample=False,
-                num_beams=1,
-                temperature=None,
-                top_p=None,
-                top_k=None,
-            )
-            # Trim the entire prompt, including expanded visual placeholders.
-            answer = output[:, length:].cpu()
+            gpu_inputs = None
+            output = None
+            try:
+                gpu_inputs = inputs.to(self.device)
+                output = self._vlm.generate(
+                    **gpu_inputs,
+                    max_new_tokens=self.cfg["max_new_tokens"],
+                    do_sample=False,
+                    num_beams=1,
+                    temperature=None,
+                    top_p=None,
+                    top_k=None,
+                )
+                # Trim the entire prompt, including expanded visual placeholders.
+                answer = output[:, length:].cpu()
+            finally:
+                del gpu_inputs, output, inputs
             self.stats["tokens_out"] += answer.shape[1]
             return proc.batch_decode(
                 answer, skip_special_tokens=True, clean_up_tokenization_spaces=False

@@ -95,7 +95,6 @@ def _rank_v4(
     intervals=None,
     error=None,
     role_scores=None,
-    rerank_grid=None,
 ):
     cfg = v4_cfg or {}
     pool_k = int(cfg.get("pool_k", 40))
@@ -103,15 +102,12 @@ def _rank_v4(
     eta_l = float(cfg.get("eta_l", 0.20))
     eta_role = float(cfg.get("eta_role", 0.03))
     verify_top = int(cfg.get("verify_top", 3))
-    grid_k = int(cfg.get("grid_k", 9))
-    vlm_weight = float(cfg.get("vlm_weight", 0.70))
     drift_floor = float(cfg.get("drift_floor", 0.70))
     unclear_penalty = float(cfg.get("unclear_penalty", 0.25))
 
     a_use = path.vector(ids, a_ref if a_ref is not None else a)
     verdicts = {}
     generation_calls, generation_images = 1, 1
-    extra_calls, extra_images = 0, 0
     chosen = None
     warnings = []
 
@@ -123,8 +119,8 @@ def _rank_v4(
             "lambda": weight,
             "reason": ",".join(warnings + [reason]),
             "verified": list(verdicts),
-            "calls": generation_calls + len(verdicts) + extra_calls,
-            "images": generation_images + 2 * len(verdicts) + extra_images,
+            "calls": generation_calls + len(verdicts),
+            "images": generation_images + 2 * len(verdicts),
         }
 
     if error in ("initial", "empty"):
@@ -180,26 +176,6 @@ def _rank_v4(
     for row in reranked:
         rerank_map[row["id"]] = float(row["S_rerank"])
 
-    if method in ("P-v4", "P-v4-nodrift") and rerank_grid is not None and grid_k >= 2 and len(pool_order) >= 2:
-        grid_targets = list(pool_order[: min(grid_k, len(pool_order))])
-        if A not in grid_targets and A in pool_set:
-            grid_targets[-1] = A
-        grid_result = rerank_grid(grid_targets)
-        extra_calls += 1
-        extra_images += 2
-        if grid_result is not None:
-            fused_grid, reason = selector.fuse_grid_rerank(
-                grid_targets, grid_result[0], grid_result[1], rerank_map, vlm_weight=vlm_weight
-            )
-            fused_set = set(fused_grid)
-            final_ranking = fused_grid + [i for i in full_reranked if i not in fused_set]
-            winner = final_ranking[0]
-            if winner != A:
-                chosen = winner
-            return finish(final_ranking, lambda_w, reason)
-        warnings.append("grid_parse_skip")
-        return finish(full_reranked, lambda_w, "v4_rerank_retained")
-
     # Select up to verify_top unique high-priority candidates for VLM verification.
     verify_targets = []
     for cand in [A, *pool_order[:verify_top], F]:
@@ -220,16 +196,18 @@ def _rank_v4(
         check(cand, role)
 
     tie_scores = base_map if method == "P-v4-clip-tie" else rerank_map
-    winner, reason = selector.accept_v4(
+    verified_order, reason = selector.rank_verified_v4(
         A,
         verify_targets,
         verdicts,
         tie_scores,
         unclear_penalty=unclear_penalty,
     )
+    winner = verified_order[0]
     if winner != A:
         chosen = winner
-    final_ranking = [winner] + [i for i in full_reranked if i != winner]
+    verified_set = set(verified_order)
+    final_ranking = verified_order + [i for i in full_reranked if i not in verified_set]
     return finish(final_ranking, lambda_w, reason)
 
 
@@ -253,7 +231,6 @@ def rank(
     drift_cos=1.0,
     v4_cfg=None,
     role_scores=None,
-    rerank_grid=None,
 ):
     """Run one method on one reference-free gallery, without target labels.
 
@@ -284,7 +261,6 @@ def rank(
             intervals=intervals,
             error=error,
             role_scores=role_scores,
-            rerank_grid=rerank_grid,
         )
     a = path.vector(ids, a)
     verdicts = {}

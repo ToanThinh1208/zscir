@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import sys
 import time
 from collections import defaultdict
 from statistics import fmean
@@ -22,6 +23,14 @@ def select_live_queries(queries: list[dict], limit: int | None, seed: int) -> li
     q_count, rem = divmod(limit, len(groups))
     quotas = {g: q_count + (1 if idx < rem else 0) for idx, g in enumerate(groups)}
     return data.sample_smoke_queries(queries, quotas, seed, limit=limit)
+
+
+def _clear_cuda_cache() -> None:
+    if "torch" in sys.modules:
+        try:
+            sys.modules["torch"].cuda.empty_cache()
+        except Exception:
+            pass
 
 
 def _run_live_block(ctx, block, batch, order, repeat, gpu, key, skips):
@@ -68,6 +77,7 @@ def _run_live_block(ctx, block, batch, order, repeat, gpu, key, skips):
             )
     save_lines(block / "times.jsonl", records)
     seal(block, "block_done.json", ["times.jsonl"], n=n, key=key)
+    _clear_cuda_cache()
     print(f"Live {block.name} · {n}", flush=True)
 
 

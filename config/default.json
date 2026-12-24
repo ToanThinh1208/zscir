@@ -1,5 +1,5 @@
 {
-  "version": "zscir-v4.1-qwen7b",
+  "version": "zscir-v4.2-qwen7b",
   "seed": 17,
   "bootstrap": 10000,
   "random_seeds": 10,
@@ -16,8 +16,6 @@
     "eta_l": 0.2,
     "eta_role": 0.03,
     "verify_top": 3,
-    "grid_k": 9,
-    "vlm_weight": 0.7,
     "drift_floor": 0.7,
     "unclear_penalty": 0.25
   },

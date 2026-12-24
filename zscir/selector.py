@@ -160,45 +160,68 @@ def score_pool(
     return sorted(out, key=lambda r: (-r["S_rerank"], -r["base"], r["id"]))
 
 
-def fuse_grid_rerank(
-    grid_ids: list[str],
-    vlm_order: list[int],
-    vlm_scores: Mapping[int, float],
-    stage1_scores: Mapping[str, float],
+def rank_verified_v4(
+    A: str,
+    candidate_ids: list[str],
+    verdicts: Mapping,
+    tie_scores: Mapping[str, float],
     *,
-    vlm_weight: float = 0.70,
+    count_only: bool = False,
+    unclear_penalty: float = 0.25,
 ) -> tuple[list[str], str]:
-    """Adaptively fuse Stage-1 scores with listwise VLM grid rankings and 0..10 ratings."""
-    n = len(grid_ids)
-    if n <= 1:
-        return list(grid_ids), "v4_grid_retain"
-    s1_vals = np.asarray([float(stage1_scores.get(cid, 0.0)) for cid in grid_ids], dtype=np.float64)
-    s1_min, s1_max = float(s1_vals.min()), float(s1_vals.max())
-    if s1_max - s1_min > 1e-12:
-        s1_norm = (s1_vals - s1_min) / (s1_max - s1_min)
-    else:
-        s1_norm = np.linspace(1.0, 0.0, n)
+    """Preservation-aware ranking of ALL verified candidates.
 
-    rank_pos = {tile: pos for pos, tile in enumerate(vlm_order)}
-    raw_vlm = np.asarray([float(vlm_scores.get(i + 1, 0.0)) for i in range(n)], dtype=np.float64)
-    score_span = float(raw_vlm.max() - raw_vlm.min()) if n else 0.0
-    w = float(np.clip(vlm_weight, 0.0, 1.0))
-    if score_span < 0.5 and list(vlm_order) == list(range(1, n + 1)):
-        w *= 0.5
+    Demotes candidates that violate conditions passed by A below all preserved
+    candidates, ranks by verified pass count (penalizing 'unclear'), and breaks
+    ties continuously using tie_scores. Uses (-orig_pos) as the final tie-breaker
+    so ranked[0] matches accept_v4(...) identically on every input.
+    """
+    ordered = list(dict.fromkeys([A, *candidate_ids]))
+    reference = verdicts.get(A)
+    if not valid_verdict(reference):
+        valid_candidates = [i for i in ordered if valid_verdict(verdicts.get(i))]
+        if not valid_candidates:
+            return ordered, "retain_A"
+        invalid_candidates = [i for i in ordered if i not in valid_candidates]
+        valid_sorted = sorted(
+            valid_candidates,
+            key=lambda i: (float(tie_scores.get(i, -1e9)), i != A, i),
+            reverse=True,
+        )
+        ranked = valid_sorted + invalid_candidates
+        return ranked, "retain_A" if ranked[0] == A else "v4_verified_fallback"
 
-    scored = []
-    for i, cid in enumerate(grid_ids):
-        tile = i + 1
-        pos = rank_pos.get(tile, n - 1)
-        vlm_rating = float(np.clip(raw_vlm[i] / 10.0, 0.0, 1.0))
-        vlm_rr = float(n - pos) / float(n)
-        vlm_signal = 0.6 * vlm_rating + 0.4 * vlm_rr
-        fused = (1.0 - w) * float(s1_norm[i]) + w * vlm_signal
-        scored.append((fused, float(s1_vals[i]), cid))
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    ranked_ids = [cid for _, _, cid in scored]
-    reason = "v4_grid_rerank" if ranked_ids != list(grid_ids) else "v4_grid_retain"
-    return ranked_ids, reason
+    held = {k for k, v in reference.items() if v == "pass"}
+    a_pass_count = len(held)
+    keyed = []
+    for pos, i in enumerate(ordered):
+        labels = verdicts.get(i)
+        if valid_verdict(labels, reference):
+            proven = {k for k, v in labels.items() if v == "pass"}
+            failed = {k for k, v in labels.items() if v == "fail"}
+            unclear = {k for k, v in labels.items() if v == "unclear"}
+            preserved = 1 if (count_only or i == A or not (held & failed)) else 0
+            key = (
+                1,
+                preserved,
+                len(proven),
+                -len(failed),
+                -float(unclear_penalty) * len(unclear),
+                float(tie_scores.get(i, -1e9)),
+                -pos,
+            )
+        else:
+            key = (0, 0, -1, -1, 0.0, float(tie_scores.get(i, -1e9)), -pos)
+        keyed.append((key, i))
+    keyed.sort(key=lambda item: item[0], reverse=True)
+    ranked = [i for _, i in keyed]
+    winner = ranked[0]
+    if winner == A:
+        return ranked, "retain_A"
+    best_pass = sum(v == "pass" for v in verdicts[winner].values())
+    if best_pass > a_pass_count:
+        return ranked, "v4_verified_improve"
+    return ranked, "v4_verified_tiebreak"
 
 
 def accept_v4(
