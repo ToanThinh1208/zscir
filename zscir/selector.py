@@ -120,28 +120,85 @@ def score_pool(
     eta_l: float = 0.20,
     gamma: float = 0.05,
     use_attr: bool = True,
+    role_scores: Mapping[str, float] | None = None,
+    eta_role: float = 0.03,
 ) -> list[dict]:
-    """Rerank an arbitrary Top-K candidate pool using base retrieval + attribute utility."""
+    """Rerank an arbitrary Top-K candidate pool using base retrieval + attribute utility + role scores."""
     if not entries:
         return []
     has_probs = bool(use_attr and probabilities and A in probabilities and len(probabilities[A]) > 0)
     p_a = np.asarray(probabilities[A], dtype=np.float64) if has_probs else None
+    role_z_map: dict[str, float] = {}
+    if role_scores:
+        present = [(row["id"], float(role_scores[row["id"]])) for row in entries if row["id"] in role_scores]
+        if present:
+            arr = np.asarray([val for _, val in present], dtype=np.float64)
+            mean = float(arr.mean())
+            std = float(arr.std())
+            if std > 1e-8:
+                for cid, val in present:
+                    role_z_map[cid] = float(np.clip((val - mean) / std, -3.0, 3.0))
+            else:
+                for cid, _ in present:
+                    role_z_map[cid] = 0.0
     out = []
     for row in entries:
         cid = row["id"]
         base = float(base_map[cid])
         width = float(row.get("width", 0.0))
+        role_bonus = float(eta_role) * role_z_map.get(cid, 0.0) if role_z_map else 0.0
         if has_probs and cid in probabilities:
             p_i = np.asarray(probabilities[cid], dtype=np.float64)
             delta = p_i - p_a
             gain = float(((1.0 - p_a) * np.maximum(0.0, delta)).mean())
             loss = float((p_a * np.maximum(0.0, -delta)).mean())
-            score = base + eta_g * gain - eta_l * loss + gamma * width
+            score = base + eta_g * gain - eta_l * loss + gamma * width + role_bonus
             out.append(dict(row, base=base, G=gain, L=loss, S_rerank=float(score)))
         else:
-            score = base + gamma * width
+            score = base + gamma * width + role_bonus
             out.append(dict(row, base=base, G=None, L=None, S_rerank=float(score)))
     return sorted(out, key=lambda r: (-r["S_rerank"], -r["base"], r["id"]))
+
+
+def fuse_grid_rerank(
+    grid_ids: list[str],
+    vlm_order: list[int],
+    vlm_scores: Mapping[int, float],
+    stage1_scores: Mapping[str, float],
+    *,
+    vlm_weight: float = 0.70,
+) -> tuple[list[str], str]:
+    """Adaptively fuse Stage-1 scores with listwise VLM grid rankings and 0..10 ratings."""
+    n = len(grid_ids)
+    if n <= 1:
+        return list(grid_ids), "v4_grid_retain"
+    s1_vals = np.asarray([float(stage1_scores.get(cid, 0.0)) for cid in grid_ids], dtype=np.float64)
+    s1_min, s1_max = float(s1_vals.min()), float(s1_vals.max())
+    if s1_max - s1_min > 1e-12:
+        s1_norm = (s1_vals - s1_min) / (s1_max - s1_min)
+    else:
+        s1_norm = np.linspace(1.0, 0.0, n)
+
+    rank_pos = {tile: pos for pos, tile in enumerate(vlm_order)}
+    raw_vlm = np.asarray([float(vlm_scores.get(i + 1, 0.0)) for i in range(n)], dtype=np.float64)
+    score_span = float(raw_vlm.max() - raw_vlm.min()) if n else 0.0
+    w = float(np.clip(vlm_weight, 0.0, 1.0))
+    if score_span < 0.5 and list(vlm_order) == list(range(1, n + 1)):
+        w *= 0.5
+
+    scored = []
+    for i, cid in enumerate(grid_ids):
+        tile = i + 1
+        pos = rank_pos.get(tile, n - 1)
+        vlm_rating = float(np.clip(raw_vlm[i] / 10.0, 0.0, 1.0))
+        vlm_rr = float(n - pos) / float(n)
+        vlm_signal = 0.6 * vlm_rating + 0.4 * vlm_rr
+        fused = (1.0 - w) * float(s1_norm[i]) + w * vlm_signal
+        scored.append((fused, float(s1_vals[i]), cid))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    ranked_ids = [cid for _, _, cid in scored]
+    reason = "v4_grid_rerank" if ranked_ids != list(grid_ids) else "v4_grid_retain"
+    return ranked_ids, reason
 
 
 def accept_v4(

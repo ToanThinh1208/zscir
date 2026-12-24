@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 
 
@@ -46,6 +47,12 @@ _EVIDENCE_STOPWORDS = frozenset({
     "its", "they", "them", "their", "there", "here", "has", "have",
     "had", "as", "make", "made", "change", "changed", "show", "shows",
     "showing", "shown", "image", "picture", "photo", "scene", "object",
+    "add", "added", "adding", "keep", "kept", "keeping", "replace", "replaced",
+    "replacing", "put", "set", "turn", "turned", "become", "becomes", "must",
+    "should", "need", "needs", "also", "now", "more", "very", "visible",
+    "visibly", "appear", "appears", "appearing", "include", "includes",
+    "including", "contain", "contains", "containing", "feature", "features",
+    "featuring", "instead",
 })
 _NEGATION_TOKENS = frozenset({"no", "not", "without", "none", "absent", "remove", "removed", "missing"})
 _ABSTRACT_SUBJECTS = frozenset({
@@ -430,17 +437,86 @@ def parse_q0_only(raw: str) -> str:
 
 
 def parse_rewrite(raw: str) -> str:
-    return _string(_payload(raw, "q1")["q1"])
+    obj = _load_json_object(raw, strict_body=False)
+    return _string(obj.get("q1"))
 
 
 def parse_verdict(raw: str, conditions: list[dict]) -> dict[str, str]:
-    labels = _payload(raw, "verdicts")["verdicts"]
+    obj = _load_json_object(raw, strict_body=False)
+    labels = obj.get("verdicts")
     ids = [c["id"] for c in conditions]
     if not isinstance(labels, dict) or set(labels) != set(ids) or len(labels) != len(ids):
         raise ValueError("Verdict ids differ from locked condition ids")
-    if any(label not in ("pass", "fail", "unclear") for label in labels.values()):
-        raise ValueError("Expected pass, fail or unclear")
-    return {key: labels[key] for key in ids}
+    normalized = {}
+    for key in ids:
+        val = labels[key]
+        if isinstance(val, str):
+            val = val.strip().casefold()
+        if val not in ("pass", "fail", "unclear"):
+            raise ValueError("Expected pass, fail or unclear")
+        normalized[key] = val
+    return normalized
+
+
+_TILE_KEY_RE = re.compile(r"^\D*(\d+)\D*$")
+
+
+def parse_grid_rerank(raw: str, count: int) -> tuple[list[int], dict[int, float]]:
+    """Parse listwise grid rerank output into a complete 1..count order and clamped 0..10 scores."""
+    if count < 1:
+        raise ValueError("Expected count >= 1")
+    obj = _load_json_object(raw, strict_body=False)
+
+    scores: dict[int, float] = {}
+    raw_scores = obj.get("scores")
+    if isinstance(raw_scores, dict):
+        for k, v in raw_scores.items():
+            idx = None
+            if isinstance(k, int) and not isinstance(k, bool):
+                idx = k
+            elif isinstance(k, str):
+                m = _TILE_KEY_RE.match(k.strip())
+                if m:
+                    idx = int(m.group(1))
+            if idx is None or not (1 <= idx <= count):
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                val = float(v)
+                if math.isfinite(val):
+                    scores[idx] = max(0.0, min(10.0, val))
+            elif isinstance(v, str):
+                try:
+                    val = float(v.strip())
+                except ValueError:
+                    continue
+                if math.isfinite(val):
+                    scores[idx] = max(0.0, min(10.0, val))
+
+    ranking: list[int] = []
+    seen: set[int] = set()
+    raw_ranking = obj.get("ranking")
+    if isinstance(raw_ranking, list):
+        for item in raw_ranking:
+            idx = None
+            if isinstance(item, int) and not isinstance(item, bool):
+                idx = item
+            elif isinstance(item, str):
+                m = _TILE_KEY_RE.match(item.strip())
+                if m:
+                    idx = int(m.group(1))
+            if idx is not None and 1 <= idx <= count and idx not in seen:
+                seen.add(idx)
+                ranking.append(idx)
+
+    if not ranking and not scores:
+        raise ValueError("Empty or invalid grid rerank output")
+
+    missing = sorted((i for i in range(1, count + 1) if i not in seen), key=lambda i: (-scores.get(i, -1.0), i))
+    ranking.extend(missing)
+    for pos, idx in enumerate(ranking):
+        if idx not in scores:
+            scores[idx] = 10.0 * (count - pos) / count
+    return ranking, scores
 
 
 def parse_caption(raw: str) -> str:

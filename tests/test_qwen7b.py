@@ -189,3 +189,14 @@ class Qwen7B(unittest.TestCase):
         self.assertIn('Requested visual edit: "make it blue"', prompt)
         self.assertIn('"q0": "a blue car"', prompt)
         self.assertIn('"conditions"', prompt)
+
+    def test_rerank_grid_message_includes_count_and_ranking(self):
+        messages = self.model._messages(
+            "rerank_grid",
+            [None, None],
+            {"instruction": "make it blue", "conditions": [], "count": 4},
+        )
+        prompt = messages[1]["content"][-1]["text"]
+        self.assertIn('"count": 4', prompt)
+        self.assertIn('"ranking"', prompt)
+        self.assertIn('"scores"', prompt)

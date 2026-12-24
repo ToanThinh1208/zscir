@@ -17,6 +17,7 @@ _TASKS = {
     "rewrite": (4, {"instruction", "q0", "conditions"}),
     "nofb": (1, {"instruction", "q0", "conditions"}),
     "verify": (2, {"instruction", "conditions"}),
+    "rerank_grid": (2, {"instruction", "conditions", "count"}),
     "caption": (1, set()),
     "edit": (0, {"instruction", "caption"}),
     "gmixer": (1, {"instruction"}),

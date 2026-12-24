@@ -8,7 +8,7 @@ import numpy as np
 
 from baseline import clip_slerp, rankers, reference
 
-from . import path, schema, selector
+from . import montage, path, schema, selector
 from .common import digest
 
 
@@ -40,6 +40,7 @@ class QuerySession:
         self.scores = {}
         self.verdicts, self.probs = {}, {}
         self.pairs = None
+        self.role_cache, self.role_specs, self.grid_reranks = {}, None, {}
         self.errors = {}
         self.error_details = {}
 
@@ -56,6 +57,26 @@ class QuerySession:
             s = self.vectors[self.indices] @ arr
         self.add_time("retrieval_seconds", start)
         return s.astype(np.float64)
+
+    def _slerp_ref_scores(self, text_vec):
+        v4 = self.cfg.get("v4") or {}
+        alphas = v4.get("alphas")
+        if alphas:
+            alpha_list = [float(a) for a in alphas]
+            raw_w = v4.get("alpha_weights") or [1.0] * len(alpha_list)
+            weights = np.asarray(raw_w, dtype=np.float64)
+            if len(weights) != len(alpha_list) or weights.sum() <= 0:
+                weights = np.full(len(alpha_list), 1.0 / len(alpha_list), dtype=np.float64)
+            else:
+                weights = weights / weights.sum()
+            total = np.zeros(len(self.ids), dtype=np.float64)
+            for alpha, w in zip(alpha_list, weights):
+                q_vec = clip_slerp.slerp(self.ref_vector, text_vec, alpha)
+                total += float(w) * self.scores_for_vector(q_vec)
+            return total
+        alpha = float(v4.get("alpha", 0.8))
+        q_vec = clip_slerp.slerp(self.ref_vector, text_vec, alpha)
+        return self.scores_for_vector(q_vec)
 
     def scores_for(self, text):
         start = perf_counter()
@@ -159,12 +180,11 @@ class QuerySession:
         else:
             t0, a = self.scores_for(q0)
         self.scores.update(t0=t0, a=a)
-        alpha = float((self.cfg.get("v4") or {}).get("alpha", 0.8))
-        q0_ref = clip_slerp.slerp(self.ref_vector, t0, alpha)
-        a_ref = self.scores_for_vector(q0_ref)
+        a_ref = self._slerp_ref_scores(t0)
         self.scores["a_ref"] = a_ref
         ref_t0_cos = float(np.clip(np.dot(self.ref_vector, t0), -1.0, 1.0))
         ranked = path.order(self.ids, a)
+        feedback = path.order(self.ids, a_ref)[:3]
         top = np.partition(a, -2)[-2:] if len(a) > 1 else [0.0, 0.0]
         self.evidence.update(
             id=self.query["id"],
@@ -172,7 +192,7 @@ class QuerySession:
             conditions=conditions,
             D=sum(1 for c in conditions if c.get("positive") and c.get("negative")),
             A=ranked[0],
-            feedback=ranked[:3],
+            feedback=feedback,
             gap=float(top[-1] - top[-2]),
             ref_t0_cos=ref_t0_cos,
             error=error,
@@ -214,9 +234,7 @@ class QuerySession:
         if error:
             s[prefix + "b_ref"] = s.get("a_ref", s["a"])
         else:
-            alpha = float((self.cfg.get("v4") or {}).get("alpha", 0.8))
-            q1_ref = clip_slerp.slerp(self.ref_vector, t1, alpha)
-            s[prefix + "b_ref"] = self.scores_for_vector(q1_ref)
+            s[prefix + "b_ref"] = self._slerp_ref_scores(t1)
         drift_cos = float(np.clip(np.dot(np.asarray(s["t0"], dtype=np.float64), np.asarray(t1, dtype=np.float64)), -1.0, 1.0))
         ref_t1_cos = float(np.clip(np.dot(self.ref_vector, np.asarray(t1, dtype=np.float64)), -1.0, 1.0))
         start = perf_counter()
@@ -269,6 +287,73 @@ class QuerySession:
             self.probs.update(zip(unseen, prob.tolist()))
         self.add_time("attribute_seconds", start)
         return {i: self.probs[i] for i in names}
+
+    def role_scores(self, names):
+        conditions = self.evidence.get("conditions") or []
+        if not conditions or not names:
+            return {}
+        start = perf_counter()
+        unseen = [i for i in names if i not in self.role_cache and i in self.lookup]
+        if unseen:
+            if self.role_specs is None:
+                phrases, signs = [], []
+                for c in conditions:
+                    role = c.get("role")
+                    obj = (c.get("object") or "").strip()
+                    attr = (c.get("attribute") or "").strip()
+                    if role == "remove":
+                        phrase = obj or attr
+                        sign = -1.0
+                    elif role in ("add", "keep"):
+                        if obj and obj.casefold() in attr.casefold():
+                            phrase = attr
+                        else:
+                            phrase = f"{obj} {attr}".strip()
+                        sign = 1.0
+                    else:
+                        continue
+                    if phrase:
+                        phrases.append(phrase)
+                        signs.append(sign)
+                if phrases:
+                    vecs = self.model.encode_texts(phrases)
+                    self.role_specs = (vecs, np.asarray(signs, dtype=np.float64))
+                else:
+                    self.role_specs = (None, None)
+            vecs, signs = self.role_specs
+            if vecs is not None and len(signs) > 0:
+                logits = self.vectors[[self.lookup[i] for i in unseen]] @ vecs.T
+                agg = (logits * signs[None, :]).mean(axis=1)
+                self.role_cache.update(zip(unseen, agg.astype(float).tolist()))
+        self.add_time("attribute_seconds", start)
+        return {i: self.role_cache[i] for i in names if i in self.role_cache}
+
+    def rerank_grid(self, names):
+        key = tuple(names)
+        if key not in self.grid_reranks:
+            start = perf_counter()
+            conditions = self.evidence.get("conditions") or []
+            compact_conds = [
+                {k: c[k] for k in ("id", "object", "attribute", "role", "evidence") if k in c}
+                for c in conditions
+            ]
+            try:
+                grid_im = montage.build_candidate_grid([self.open(i) for i in names])
+                raw = self.model.generate(
+                    "rerank_grid",
+                    [self.ref, grid_im],
+                    instruction=self.query["instruction"],
+                    conditions=compact_conds,
+                    count=len(names),
+                )
+                parsed = schema.parse_grid_rerank(raw, len(names))
+            except (ValueError, RuntimeError) as exc:
+                self.errors["rerank_grid"] = type(exc).__name__
+                self.error_details["rerank_grid"] = {"message": str(exc)[:200]}
+                parsed = None
+            self.grid_reranks[key] = parsed
+            self.add_time("verification_seconds", start)
+        return self.grid_reranks[key]
 
     def verify(self, name):
         if name not in self.verdicts:
@@ -340,6 +425,8 @@ class QuerySession:
                 b_ref=scores.get("nofb_b_ref" if method == "P-noFB" else "b_ref"),
                 drift_cos=item.get("drift_cos", 1.0),
                 v4_cfg=self.cfg.get("v4"),
+                role_scores=self.role_scores,
+                rerank_grid=self.rerank_grid,
             )
         self.add_time("ranking_inclusive_seconds", start)
         result["skip"] = result["reason"] == "skip"

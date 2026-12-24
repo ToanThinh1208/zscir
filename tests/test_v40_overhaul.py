@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 from baseline import clip_slerp, rankers
-from zscir import engine, path, selector
+from zscir import engine, montage, path, selector
 from zscir import proposal_pipeline as pipeline
 from zscir.metrics import metrics
 
@@ -144,6 +147,119 @@ class V40PillarsTests(unittest.TestCase):
         self.assertIsNone(rec["intervals"][0]["G"])
         self.assertIsNone(rec["intervals"][0]["L"])
         self.assertIsNone(rec["intervals"][0]["U"])
+
+    def test_montage_grid_layouts(self):
+        expected = {
+            1: (1, 1),
+            4: (2, 2),
+            6: (3, 2),
+            9: (3, 3),
+            12: (4, 3),
+        }
+        for n, (cols, rows) in expected.items():
+            imgs = [Image.new("RGB", (60 + i * 5, 40 + i * 3), (i * 15, 100, 200)) for i in range(n)]
+            grid = montage.build_candidate_grid(imgs, cell_size=64, pad=4)
+            self.assertEqual(grid.mode, "RGB")
+            self.assertEqual(grid.size, (cols * 64 + (cols + 1) * 4, rows * 64 + (rows + 1) * 4))
+        with self.assertRaises(ValueError):
+            montage.build_candidate_grid([])
+
+    def test_score_pool_role_scores_when_D_zero(self):
+        # D == 0 (empty probabilities), role debiasing promotes target without unwanted object.
+        entries = [{"id": "bad_with_car", "width": 0.0}, {"id": "good_no_car", "width": 0.0}]
+        base_map = {"bad_with_car": 0.51, "good_no_car": 0.50}
+        role_scores = {"bad_with_car": -0.6, "good_no_car": 0.8}
+        res = selector.score_pool(
+            entries, "bad_with_car", {}, base_map, role_scores=role_scores, eta_role=0.05
+        )
+        self.assertEqual([r["id"] for r in res], ["good_no_car", "bad_with_car"])
+
+    def test_fuse_grid_rerank_multi_position_and_dampening(self):
+        grid_ids = [f"c{i}" for i in range(1, 10)]
+        stage1 = {cid: 1.0 - 0.05 * i for i, cid in enumerate(grid_ids)}
+        vlm_order = [5, 8, 2, 1, 3, 4, 6, 7, 9]
+        vlm_scores = {5: 9.5, 8: 9.0, 2: 8.0, 1: 5.0, 3: 4.0, 4: 3.5, 6: 3.0, 7: 2.0, 9: 1.0}
+        fused, reason = selector.fuse_grid_rerank(grid_ids, vlm_order, vlm_scores, stage1, vlm_weight=0.7)
+        self.assertEqual(reason, "v4_grid_rerank")
+        self.assertEqual(fused[:2], ["c5", "c2"])
+        self.assertLess(fused.index("c8"), 4)
+        self.assertGreater(fused.index("c1"), 0)
+        # Flat scores preserving order stay identical
+        flat_scores = {i: 5.0 for i in range(1, 10)}
+        fused_flat, reason_flat = selector.fuse_grid_rerank(
+            grid_ids, list(range(1, 10)), flat_scores, stage1, vlm_weight=0.7
+        )
+        self.assertEqual(reason_flat, "v4_grid_retain")
+        self.assertEqual(fused_flat, grid_ids)
+
+    def test_p_v4_grid_rerank_accounting_and_graceful_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = pipeline.setup_run(output_dir=tmp, bootstrap=50, random_seeds=2)
+            pipeline.lock_data(ctx)
+            pipeline.build_evidence(ctx)
+            q = ctx.data.queries[0]
+
+            # Valid grid rerank: 3 VLM calls (initial, rewrite, rerank_grid), 7 images (1+4+2)
+            ctx.model.reset_stats()
+            session = ctx.session(q)
+            res = session.run("P-v4", 17, live=True)
+            self.assertEqual(res["calls"], 3)
+            self.assertEqual(res["images"], 7)
+            self.assertEqual(res["calls"], ctx.model.stats["calls"])
+            self.assertEqual(res["images"], ctx.model.stats["images"])
+            self.assertEqual(res["error"], "")
+
+            # Malformed grid rerank output: graceful zero-error recovery
+            orig_gen = ctx.model.generate
+
+            def bad_grid(task, images, **fields):
+                if task == "rerank_grid":
+                    return "not valid json"
+                return orig_gen(task, images, **fields)
+
+            ctx.model.reset_stats()
+            session2 = ctx.session(q)
+            with patch.object(ctx.model, "generate", side_effect=bad_grid):
+                res2 = session2.run("P-v4", 17, live=True)
+            self.assertEqual(res2["error"], "")
+            self.assertIn("grid_parse_skip", res2["reason"])
+            self.assertNotIn("fallback", res2["reason"])
+            self.assertEqual(res2["calls"], 3)
+            self.assertEqual(res2["images"], 7)
+            self.assertCountEqual(res2["ranking"], session2.ids)
+
+    def test_initial_uses_multi_alpha_slerp_and_a_ref_feedback(self):
+        # Construct gallery where text-only `a` winner is `distractor` (along y-axis),
+        # while multi-alpha SLERP `a_ref` prefers `anchor` (between ref x-axis and y-axis).
+        ids = ["ref", "distractor", "anchor", "other"]
+        vectors = np.array(
+            [
+                [1.0, 0.0],
+                [0.0, 1.0],
+                [0.6, 0.8],
+                [0.9, -0.4358899],
+            ],
+            dtype=np.float32,
+        )
+        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+        lookup = {name: i for i, name in enumerate(ids)}
+
+        class FakeModel:
+            def generate(self, task, images, **fields):
+                return json.dumps({"q0": "target", "conditions": []})
+
+            def encode_texts(self, texts):
+                return np.array([[0.0, 1.0]], dtype=np.float32)
+
+        cfg = {
+            "dataset": "circo",
+            "v4": {"alphas": [0.55, 0.75, 0.9], "alpha_weights": [0.25, 0.5, 0.25]},
+        }
+        q = {"id": "q1", "reference": "ref", "instruction": "edit", "group": "circo"}
+        s = engine.QuerySession(cfg, FakeModel(), q, ids, vectors, lookup, lambda _: None)
+        s.initial()
+        self.assertEqual(s.evidence["A"], "distractor")
+        self.assertEqual(s.evidence["feedback"][0], "anchor")
 
 
 if __name__ == "__main__":
