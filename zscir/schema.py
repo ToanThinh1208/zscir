@@ -1,9 +1,23 @@
-"""Validate a generated answer without using a second model call."""
+"""Validate generated answers with resilient initial parsing and strict verifier contracts."""
 
 from __future__ import annotations
 
 import json
 import re
+
+
+_ARTICLES = ("the ", "an ", "a ")
+_IRREGULAR_PLURALS = {
+    "person": "people",
+    "man": "men",
+    "woman": "women",
+    "child": "children",
+    "foot": "feet",
+    "tooth": "teeth",
+    "mouse": "mice",
+}
+_IRREGULAR_SINGULARS = {v: k for k, v in _IRREGULAR_PLURALS.items()}
+_MULTI_CLAUSE_RE = re.compile(r"[,;.!?]|\b(?:and|or|also|alongside)\b")
 
 
 def _unique(pairs):
@@ -19,14 +33,60 @@ def _invalid_constant(value):
     raise ValueError(f"Invalid JSON constant {value}")
 
 
-def _payload(raw, *keys):
-    """Accept a single JSON object, optionally enclosed in a Markdown fence."""
+def _strip_fence(raw: str) -> str:
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", raw, re.I | re.S)
+    return fenced.group(1) if fenced else raw
+
+
+def _extract_balanced_json(text: str) -> str:
+    """Extract the outermost balanced {...} JSON object from surrounding prose."""
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("No JSON object found")
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    raise ValueError("Truncated JSON object")
+
+
+def _load_json_object(raw: str, *, strict_body: bool = True) -> dict:
     if not isinstance(raw, str):
         raise ValueError("Expected JSON text")
-    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", raw, re.I | re.S)
-    body = fenced.group(1) if fenced else raw
-    obj = json.loads(body, object_pairs_hook=_unique, parse_constant=_invalid_constant)
-    if not isinstance(obj, dict) or set(obj) != set(keys):
+    body = _strip_fence(raw)
+    try:
+        obj = json.loads(body, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+    except json.JSONDecodeError:
+        if strict_body:
+            raise
+        extracted = _extract_balanced_json(body)
+        obj = json.loads(extracted, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+    if not isinstance(obj, dict):
+        raise ValueError("Expected a JSON object")
+    return obj
+
+
+def _payload(raw, *keys):
+    """Accept a single JSON object, optionally enclosed in a Markdown fence."""
+    obj = _load_json_object(raw, strict_body=True)
+    if set(obj) != set(keys):
         raise ValueError(f"Expected exactly these JSON fields: {keys}")
     return obj
 
@@ -41,6 +101,79 @@ def _fold(text):
     return " ".join(text.casefold().split())
 
 
+def _fold_loose(text: str) -> str:
+    cleaned = re.sub(r"[^\w\s]", " ", text.casefold())
+    return " ".join(cleaned.split())
+
+
+def _strip_article(text: str) -> str:
+    for art in _ARTICLES:
+        if text.startswith(art):
+            return text[len(art) :].strip()
+    return text
+
+
+def _subject_variants(subject: str) -> set[str]:
+    base = _strip_article(_fold(subject).strip(" .!?"))
+    if not base:
+        return set()
+    variants = {base}
+    words = base.split()
+    last = words[-1]
+    alt_last = {last}
+    if last in _IRREGULAR_PLURALS:
+        alt_last.add(_IRREGULAR_PLURALS[last])
+    if last in _IRREGULAR_SINGULARS:
+        alt_last.add(_IRREGULAR_SINGULARS[last])
+    if last.endswith("ies") and len(last) > 3:
+        alt_last.add(last[:-3] + "y")
+    elif last.endswith("es") and len(last) > 2:
+        alt_last.add(last[:-2])
+    elif last.endswith("s") and len(last) > 1:
+        alt_last.add(last[:-1])
+    else:
+        alt_last.add(last + "s")
+        alt_last.add(last + "es")
+        if last.endswith("y") and len(last) > 1:
+            alt_last.add(last[:-1] + "ies")
+    prefix = " ".join(words[:-1])
+    for w in alt_last:
+        variants.add(f"{prefix} {w}".strip() if prefix else w)
+    return variants
+
+
+def _strip_common_frame(first: str, second: str) -> tuple[str, str, list[str]]:
+    """Strip matching outer word tokens and also return stripped context tokens."""
+    w1, w2 = first.split(), second.split()
+    stripped: list[str] = []
+    # Strip common suffix words first (e.g. "green car on road" vs "black car on road")
+    while len(w1) > 1 and len(w2) > 1 and w1[-1] == w2[-1]:
+        stripped.append(w1.pop())
+        w2.pop()
+    # Strip common prefix words (e.g. "standing near blue door" vs "standing near red door")
+    while len(w1) > 1 and len(w2) > 1 and w1[0] == w2[0]:
+        stripped.append(w1.pop(0))
+        w2.pop(0)
+    return " ".join(w1), " ".join(w2), stripped
+
+
+def _match_subject_predicates(p1: str, p2: str, variants: set[str]) -> tuple[str, str] | None:
+    for v in variants:
+        prefix = v + " "
+        if p1.startswith(prefix):
+            for v2 in variants:
+                prefix2 = v2 + " "
+                if p2.startswith(prefix2):
+                    return p1[len(prefix) :].strip(), p2[len(prefix2) :].strip()
+        suffix = " " + v
+        if p1.endswith(suffix):
+            for v2 in variants:
+                suffix2 = " " + v2
+                if p2.endswith(suffix2):
+                    return p1[: -len(suffix)].strip(), p2[: -len(suffix2)].strip()
+    return None
+
+
 def _pair(c, subject):
     """Screen for a minimal contrast. Semantic validity still needs dev review."""
     try:
@@ -48,51 +181,113 @@ def _pair(c, subject):
         neg = _string(c.get("negative"))
     except ValueError:
         return None, None
-    name = _fold(subject)
-    prefix, suffix = name + " ", " " + name
-    phrases = [_fold(t).strip(" .!?") for t in (pos, neg)]
+    variants = _subject_variants(subject)
+    if not variants:
+        return None, None
+    phrases = [_strip_article(_fold(t).strip(" .!?")) for t in (pos, neg)]
     if phrases[0] == phrases[1]:
         return None, None
-    # A contrast can be either "background in blue" vs "background in red"
-    # or "blue background" vs "red background". Both must describe the same subject.
-    if all(t.startswith(prefix) for t in phrases):
-        predicates = [t[len(prefix) :] for t in phrases]
-    elif all(t.endswith(suffix) for t in phrases):
-        predicates = [t[: -len(suffix)] for t in phrases]
-    else:
+
+    predicates = _match_subject_predicates(phrases[0], phrases[1], variants)
+    if predicates is None:
+        # Handle mid-phrase subject with identical outer frame, e.g.:
+        # "green car on road" vs "black car on road" -> stripped contains "car", diff is ("green", "black").
+        t1, t2, stripped = _strip_common_frame(phrases[0], phrases[1])
+        predicates = _match_subject_predicates(t1, t2, variants)
+        if predicates is None and t1 and t2:
+            stripped_set = set(stripped)
+            subj_in_frame = any(v in stripped_set or (len(v.split()) > 1 and v in " ".join(stripped)) for v in variants)
+            subj_in_both = any(re.search(rf"\b{re.escape(v)}\b", t1) for v in variants) and any(
+                re.search(rf"\b{re.escape(v)}\b", t2) for v in variants
+            )
+            if subj_in_frame or (subj_in_both and (t1 in variants or t2 in variants)):
+                predicates = (t1, t2)
+    if predicates is None:
         return None, None
     for predicate in predicates:
-        if not predicate or re.search(r"[,;.!?]|\b(?:and|or|also|alongside)\b", predicate):
+        if not predicate or _MULTI_CLAUSE_RE.search(predicate):
             return None, None
     return pos, neg
 
 
-def parse_initial(raw: str, instruction: str) -> tuple[str, list[dict]]:
-    """Freeze grounded requirements C, retaining those without a usable pair in C."""
-    obj = _payload(raw, "q0", "conditions")
-    q0 = _string(obj["q0"])
-    if not isinstance(obj["conditions"], list):
-        raise ValueError("Expected a list of conditions")
+def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict], dict]:
+    """Parse initial output, decoupling q0 validity from conditions and recording diagnostics."""
+    obj = _load_json_object(raw, strict_body=False)
+    extra_keys = sorted(set(obj) - {"q0", "conditions"})
+    q0 = _string(obj.get("q0"))
+    diagnostics = {
+        "total_raw": 0,
+        "kept": 0,
+        "dropped_fields": 0,
+        "dropped_role": 0,
+        "dropped_evidence": 0,
+        "valid_pairs": 0,
+        "dropped_pairs": 0,
+        "deduped_ids": 0,
+        "extra_top_keys": extra_keys,
+        "missing_conditions_list": False,
+    }
+    raw_conditions = obj.get("conditions")
+    if not isinstance(raw_conditions, list):
+        diagnostics["missing_conditions_list"] = True
+        return q0, [], diagnostics
+
+    diagnostics["total_raw"] = len(raw_conditions)
+    instr_fold = _fold(instruction)
+    instr_loose = _fold_loose(instruction)
     conditions, seen = [], set()
-    for item in obj["conditions"]:
+    next_id = 1
+    for item in raw_conditions:
         if not isinstance(item, dict):
+            diagnostics["dropped_fields"] += 1
             continue
         try:
-            c = {
-                key: _string(item.get(key)) for key in ("id", "object", "attribute", "role", "evidence")
-            }
+            c = {key: _string(item.get(key)) for key in ("object", "attribute", "role", "evidence")}
         except ValueError:
+            diagnostics["dropped_fields"] += 1
             continue
         if c["role"] not in {"keep", "add", "remove"}:
+            diagnostics["dropped_role"] += 1
             continue
-        if _fold(c["evidence"]) not in _fold(instruction):
+        ev_fold = _fold(c["evidence"])
+        ev_loose = _fold_loose(c["evidence"])
+        if ev_fold not in instr_fold and (not ev_loose or ev_loose not in instr_loose):
+            diagnostics["dropped_evidence"] += 1
             continue
-        if c["id"] in seen:
-            raise ValueError("Duplicate condition id")
-        seen.add(c["id"])
+
+        raw_id = item.get("id")
+        try:
+            cid = _string(raw_id)
+        except ValueError:
+            cid = ""
+        if not cid or cid in seen:
+            while f"c{next_id}" in seen:
+                next_id += 1
+            cid = f"c{next_id}"
+            next_id += 1
+            diagnostics["deduped_ids"] += 1
+        seen.add(cid)
+        c["id"] = cid
         c["positive"], c["negative"] = _pair(item, c["object"])
+        if c["positive"] and c["negative"]:
+            diagnostics["valid_pairs"] += 1
+        elif item.get("positive") is not None or item.get("negative") is not None:
+            diagnostics["dropped_pairs"] += 1
         conditions.append(c)
+    diagnostics["kept"] = len(conditions)
+    return q0, conditions, diagnostics
+
+
+def parse_initial(raw: str, instruction: str) -> tuple[str, list[dict]]:
+    """Freeze grounded requirements C, retaining those without a usable pair in C."""
+    q0, conditions, _ = parse_initial_detailed(raw, instruction)
     return q0, conditions
+
+
+def parse_q0_only(raw: str) -> str:
+    """Parse a lightweight retry caption containing only {"q0": "..."}."""
+    obj = _load_json_object(raw, strict_body=False)
+    return _string(obj.get("q0"))
 
 
 def parse_rewrite(raw: str) -> str:

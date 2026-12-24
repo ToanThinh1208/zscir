@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from .common import PROJECT, file_hash, lines, read, save, table
-from .metrics import cluster_ci, metrics
+from .metrics import cluster_ci, cluster_draws, metrics
 from .proposal_pipeline import _scored, setup_run
 
 PINS = read(PROJECT / "config/authors.json")
@@ -117,6 +117,9 @@ def paired(ctx, path, fmt="jsonl"):
     if scores.keys() != qs.keys():
         raise ValueError("Missing queries")
     refs = [q["reference"] for q in qs.values()]
+    expected_groups = {"fashioniq": ("dress", "shirt", "toptee"), "genecis": ("focus_attribute", "change_attribute", "focus_object", "change_object")}.get(ds)
+    present_groups = {q["group"] for q in qs.values()}
+    has_macro = expected_groups is not None and set(expected_groups) <= present_groups
     for key in next(iter(scores.values())):
         a = np.array([ours[i][key] for i in qs])
         b = np.array([scores[i][key] for i in qs])
@@ -125,6 +128,7 @@ def paired(ctx, path, fmt="jsonl"):
             mode=cfg["mode"],
             dataset=ds,
             split=cfg["split"],
+            aggregation="micro",
             metric=key,
             n=len(qs),
             P=a.mean(),
@@ -133,6 +137,32 @@ def paired(ctx, path, fmt="jsonl"):
             low=lo,
             high=hi,
         )
+        if has_macro:
+            rng = np.random.default_rng(cfg["seed"])
+            p_means, e_means, d_draws = [], [], []
+            for g in expected_groups:
+                g_ids = [qid for qid, q in qs.items() if q["group"] == g]
+                ga = np.array([ours[i][key] for i in g_ids])
+                gb = np.array([scores[i][key] for i in g_ids])
+                g_refs = [qs[i]["reference"] for i in g_ids]
+                p_means.append(ga.mean())
+                e_means.append(gb.mean())
+                d_draws.append(cluster_draws(ga - gb, g_refs, rng, cfg["bootstrap"])[:, 0])
+            macro_draws = np.mean(d_draws, axis=0)
+            mlo, mhi = np.quantile(macro_draws, [0.025, 0.975])
+            yield dict(
+                mode=cfg["mode"],
+                dataset=ds,
+                split=cfg["split"],
+                aggregation="macro",
+                metric=key,
+                n=len(qs),
+                P=float(np.mean(p_means)),
+                external=float(np.mean(e_means)),
+                delta=float(np.mean(p_means) - np.mean(e_means)),
+                low=float(mlo),
+                high=float(mhi),
+            )
 
 
 def compare(root, manifest):

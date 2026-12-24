@@ -6,10 +6,13 @@ from time import perf_counter
 
 import numpy as np
 
-from baseline import rankers, reference
+from baseline import clip_slerp, rankers, reference
 
 from . import path, schema, selector
 from .common import digest
+
+
+_FALLBACK_WEIGHTS = {"cirr": 0.9, "circo": 0.8, "fashioniq": 0.8, "genecis": 0.8}
 
 
 def check_midpoints(ids, a, b, intervals):
@@ -31,39 +34,103 @@ class QuerySession:
         self.ids = [i for i in pool if i != query["reference"]]
         self.lookup, self.vectors = lookup, vectors
         self.indices = np.fromiter((lookup[i] for i in self.ids), dtype=int)
+        self.ref_vector = np.asarray(vectors[lookup[query["reference"]]], dtype=np.float64)
         self.stats = {}
         self.evidence = {}
         self.scores = {}
         self.verdicts, self.probs = {}, {}
         self.pairs = None
         self.errors = {}
+        self.error_details = {}
 
     def add_time(self, key, start):
         self.stats[key] = self.stats.get(key, 0.0) + perf_counter() - start
 
+    def scores_for_vector(self, vec):
+        start = perf_counter()
+        arr = np.asarray(vec, dtype=self.vectors.dtype)
+        # Gather only scores when the pool spans almost the entire index.
+        if len(self.indices) * 2 >= len(self.vectors):
+            s = (self.vectors @ arr)[self.indices]
+        else:
+            s = self.vectors[self.indices] @ arr
+        self.add_time("retrieval_seconds", start)
+        return s.astype(np.float64)
+
     def scores_for(self, text):
         start = perf_counter()
         t = self.model.encode_texts([text])[0]
-        # Gather only scores when the pool spans almost the entire index.
-        if len(self.indices) * 2 >= len(self.vectors):
-            s = (self.vectors @ t)[self.indices]
-        else:
-            s = self.vectors[self.indices] @ t
         self.add_time("retrieval_seconds", start)
-        return t, s.astype(np.float64)
+        return t, self.scores_for_vector(t)
+
+    def _classify_parse_error(self, raw, exc):
+        if not isinstance(raw, str):
+            return "non_string"
+        if "{" in raw and "}" not in raw:
+            return "truncated"
+        msg = str(exc).lower()
+        if "truncated" in msg:
+            return "truncated"
+        if "duplicate" in msg:
+            return "duplicate_key"
+        if "no json" in msg:
+            return "no_json"
+        if "expecting" in msg or "json" in msg:
+            return "json_decode"
+        return type(exc).__name__
 
     def initial(self):
         instruction = self.query["instruction"]
         error = ""
+        raw = None
+        parse_diag = None
+        initial_retried = False
+        q0 = None
+        conditions: list[dict] = []
         try:
             raw = self.model.generate("initial", [self.ref], instruction=instruction)
-            q0, conditions = schema.parse_initial(raw, instruction)
+            q0, conditions, parse_diag = schema.parse_initial_detailed(raw, instruction)
             if not conditions:
                 error = "empty"
+                self.error_details["initial"] = {
+                    "reason": "no_conditions",
+                    "raw_snippet": raw[:300] if isinstance(raw, str) else "",
+                }
         except (ValueError, RuntimeError) as exc:
+            reason = self._classify_parse_error(raw, exc)
             self.errors["initial"] = type(exc).__name__
-            error, q0, conditions = "initial", instruction, []
-        t0, a = self.scores_for(q0)
+            self.error_details["initial"] = {
+                "reason": reason,
+                "message": str(exc)[:200],
+                "raw_snippet": raw[:300] if isinstance(raw, str) else "",
+            }
+            # Attempt at most one lightweight q0-only retry when output started a JSON object
+            # (e.g. truncated or malformed conditions) so we recover the visual caption.
+            if isinstance(raw, str) and "{" in raw:
+                retry_raw = None
+                initial_retried = True
+                try:
+                    retry_raw = self.model.generate("initial_q0", [self.ref], instruction=instruction)
+                    q0 = schema.parse_q0_only(retry_raw)
+                    error = "empty"
+                    self.error_details["initial"]["retry"] = "recovered_q0"
+                except (ValueError, RuntimeError) as retry_exc:
+                    self.error_details["initial"]["retry"] = f"failed:{type(retry_exc).__name__}"
+                    self.error_details["initial"]["retry_snippet"] = (
+                        retry_raw[:200] if isinstance(retry_raw, str) else ""
+                    )
+                    error, q0, conditions = "initial", instruction, []
+            else:
+                error, q0, conditions = "initial", instruction, []
+
+        if error == "initial":
+            # Replace subject-less raw instruction fallback with R1 (SLERP ref + instruction).
+            t_instr = self.model.encode_texts([instruction])[0]
+            w = _FALLBACK_WEIGHTS.get(self.cfg["dataset"], 0.8)
+            t0 = clip_slerp.slerp(self.ref_vector, t_instr, w).astype(np.float32)
+            a = self.scores_for_vector(t0)
+        else:
+            t0, a = self.scores_for(q0)
         self.scores.update(t0=t0, a=a)
         ranked = path.order(self.ids, a)
         top = np.partition(a, -2)[-2:] if len(a) > 1 else [0.0, 0.0]
@@ -77,6 +144,9 @@ class QuerySession:
             gap=float(top[-1] - top[-2]),
             error=error,
             failures=self.errors,
+            error_details=self.error_details,
+            parse_diagnostics=parse_diag,
+            initial_retried=initial_retried,
             pool_hash=digest(self.ids),
         )
 
@@ -100,6 +170,10 @@ class QuerySession:
                 q1 = schema.parse_rewrite(raw)
             except (ValueError, RuntimeError) as exc:
                 self.errors[task] = type(exc).__name__
+                self.error_details[task] = {
+                    "reason": self._classify_parse_error(None, exc),
+                    "message": str(exc)[:200],
+                }
                 error = "rewrite"
         s = self.scores
         t1, b = (s["t0"], s["a"]) if error else self.scores_for(q1)
@@ -163,6 +237,7 @@ class QuerySession:
                 verdict = schema.parse_verdict(raw, conditions)
             except (ValueError, RuntimeError) as exc:
                 self.errors["verify:" + name] = type(exc).__name__
+                self.error_details["verify:" + name] = {"message": str(exc)[:200]}
                 verdict = None
             self.verdicts[name] = verdict
             self.add_time("verification_seconds", start)

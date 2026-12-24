@@ -80,6 +80,8 @@ class DemoModels:
                 for i, (yes, no) in enumerate(PAIRS, 1)
             ]
             obj = dict(q0="initial " + ref, conditions=conditions)
+        elif task == "initial_q0":
+            obj = dict(q0="initial " + ref)
         elif task in ("rewrite", "nofb"):
             obj = dict(q1=("rewrite " if task == "rewrite" else "without feedback ") + ref)
         elif task == "verify":

@@ -1,0 +1,273 @@
+"""Regression tests for ZSCIR v3.2: resilient schema, retry/fallback, telemetry, and metrics."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+from baseline.clip_slerp import slerp
+from zscir import demo, schema
+from zscir import proposal_pipeline as pipeline
+from zscir.authors import paired
+from zscir.common import read, save_lines
+from zscir.presentation.benchmark import pivot
+from zscir.reports import _METRICS, _comparisons, _diagnostics, _figures, _groups, _means, _paired, posthoc
+
+
+class SchemaV32Tests(unittest.TestCase):
+    def test_extra_keys_and_surrounding_prose(self):
+        raw = (
+            'Here is the JSON result: '
+            '{"q0":"A green car on the road","extra_note":"ignored","conditions":['
+            '{"id":"c1","object":"car","attribute":"green","role":"add",'
+            '"evidence":"make the car green","positive":"a car painted green","negative":"a car painted red"}'
+            ']} Hope this helps!'
+        )
+        q0, conds, diag = schema.parse_initial_detailed(raw, "make the car green.")
+        self.assertEqual(q0, "A green car on the road")
+        self.assertEqual(len(conds), 1)
+        self.assertEqual(conds[0]["positive"], "a car painted green")
+        self.assertEqual(diag["extra_top_keys"], ["extra_note"])
+        self.assertEqual(diag["valid_pairs"], 1)
+
+    def test_duplicate_ids_repaired_without_losing_q0(self):
+        raw = json.dumps(
+            {
+                "q0": "A person in a blue jacket with a hat",
+                "conditions": [
+                    {
+                        "id": "c1",
+                        "object": "jacket",
+                        "attribute": "blue",
+                        "role": "add",
+                        "evidence": "blue jacket",
+                        "positive": "blue jacket",
+                        "negative": "red jacket",
+                    },
+                    {
+                        "id": "c1",
+                        "object": "hat",
+                        "attribute": "present",
+                        "role": "add",
+                        "evidence": "a hat",
+                        "positive": "the hat on head",
+                        "negative": "no hat on head",
+                    },
+                ],
+            }
+        )
+        q0, conds, diag = schema.parse_initial_detailed(raw, "add a blue jacket and a hat")
+        self.assertEqual(q0, "A person in a blue jacket with a hat")
+        self.assertEqual(len({c["id"] for c in conds}), 2)
+        self.assertEqual(diag["deduped_ids"], 1)
+
+    def test_pair_handles_articles_midphrase_and_plurals(self):
+        # Articles
+        p1 = schema._pair({"positive": "a dog sitting", "negative": "the dog standing"}, "dog")
+        self.assertEqual(p1, ("a dog sitting", "the dog standing"))
+        # Mid-phrase subject with common suffix
+        p2 = schema._pair(
+            {"positive": "green car on road", "negative": "black car on road"}, "car"
+        )
+        self.assertEqual(p2, ("green car on road", "black car on road"))
+        # Singular / plural
+        p3 = schema._pair(
+            {"positive": "two people walking", "negative": "one person walking"}, "person"
+        )
+        self.assertEqual(p3, ("two people walking", "one person walking"))
+        # Still rejects different subjects and multi-clause
+        self.assertEqual(
+            schema._pair({"positive": "blue background", "negative": "red foreground"}, "background"),
+            (None, None),
+        )
+        self.assertEqual(
+            schema._pair(
+                {"positive": "blue background", "negative": "red and striped background"},
+                "background",
+            ),
+            (None, None),
+        )
+
+
+class EngineV32Tests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.out = Path(self._tmp.name)
+        self.ctx = pipeline.setup_run(output_dir=self.out, bootstrap=50, random_seeds=2)
+        pipeline.lock_data(self.ctx)
+        pipeline.build_evidence(self.ctx)
+
+    def test_keeps_q0_when_conditions_empty(self):
+        q = self.ctx.data.queries[0]
+        session = self.ctx.session(q)
+        with patch.object(
+            self.ctx.model, "generate", return_value='{"q0":"A blue jacket outdoors","conditions":[]}'
+        ):
+            session.initial()
+        self.assertEqual(session.evidence["q0"], "A blue jacket outdoors")
+        self.assertEqual(session.evidence["error"], "empty")
+        self.assertEqual(session.evidence["error_details"]["initial"]["reason"], "no_conditions")
+
+    def test_retries_initial_q0_on_truncated_json(self):
+        q = self.ctx.data.queries[0]
+        session = self.ctx.session(q)
+        calls = []
+
+        def fake_gen(task, images, **fields):
+            calls.append(task)
+            if task == "initial":
+                return '{"q0":"A cut off...'
+            return '{"q0":"Recovered visual caption"}'
+
+        with patch.object(self.ctx.model, "generate", side_effect=fake_gen):
+            session.initial()
+        self.assertEqual(calls, ["initial", "initial_q0"])
+        self.assertEqual(session.evidence["q0"], "Recovered visual caption")
+        self.assertEqual(session.evidence["error"], "empty")
+        self.assertTrue(session.evidence["initial_retried"])
+
+    def test_r1_slerp_fallback_on_total_initial_failure(self):
+        q = self.ctx.data.queries[0]
+        session = self.ctx.session(q)
+        with patch.object(self.ctx.model, "generate", return_value="not JSON"):
+            session.initial()
+        self.assertEqual(session.evidence["error"], "initial")
+        t_instr = self.ctx.model.encode_texts([q["instruction"]])[0]
+        expected_t0 = slerp(session.ref_vector, t_instr, 0.9).astype(np.float32)
+        np.testing.assert_allclose(session.scores["t0"], expected_t0, atol=1e-5)
+
+
+class ReportsV32Tests(unittest.TestCase):
+    def _synthetic_records(self, dataset: str, groups_map: dict[str, list[tuple[str, str]]]):
+        metric_names = _METRICS[dataset]
+        rows, candidates = [], []
+        for g, items in groups_map.items():
+            for qid, ref in items:
+                candidates.append(
+                    {
+                        "id": qid,
+                        "K": 2,
+                        "D": 1,
+                        "conditions": [{"id": "c1", "role": "add"}],
+                        "error": "",
+                        "failures": {},
+                    }
+                )
+                for m, delta in (("P", 0.1), ("B4", 0.0), ("B0", 0.05), ("B1", 0.02)):
+                    m_scores = {k: 0.4 + delta for k in metric_names}
+                    m_scores.setdefault("R@1", 0.2 + delta)
+                    rows.append(
+                        {
+                            "id": qid,
+                            "method": m,
+                            "seed": 17,
+                            "dataset": dataset,
+                            "split": "val",
+                            "protocol": "p",
+                            "reference": ref,
+                            "group": g,
+                            "error": "",
+                            "top": "t1" if m == "P" else "t0",
+                            "M": "m1" if m == "P" else "m0",
+                            "calls": 2,
+                            "images": 4,
+                            "M_hit": m == "P",
+                            "A_hit": False,
+                            "endpoint_hit": False,
+                            "target_in_M": True,
+                            "metrics": m_scores,
+                        }
+                    )
+        return rows, candidates
+
+    def test_genecis_macro_row_and_benchmark_pivot(self):
+        cfg = {"dataset": "genecis", "mode": "full", "split": "val", "seed": 17, "bootstrap": 200}
+        groups_map = {
+            g: [(f"{g}-{i}", f"ref-{g}-{i}") for i in range(4)]
+            for g in ("focus_attribute", "change_attribute", "focus_object", "change_object")
+        }
+        rows, cands = self._synthetic_records("genecis", groups_map)
+        evidence, data = _paired(cfg, rows, cands)
+        groups = _groups(cfg, data)
+        main = _means(cfg, data, groups, {})
+        self.assertTrue(any(r["group"] == "macro" for r in main))
+        df = pd.DataFrame(main)
+        wide = pivot(df, cfg)
+        self.assertIn("Avg@1", wide.columns)
+        h1, abl = _comparisons(cfg, data, evidence, groups)
+        self.assertTrue(any(r["group"] == "macro" for r in h1))
+        self.assertTrue(any(r["group"] == "macro" for r in abl))
+
+    def test_circo_primary_metric_in_h1_diagnostics_and_posthoc(self):
+        cfg = {"dataset": "circo", "mode": "full", "split": "val", "seed": 17, "bootstrap": 200}
+        rows, cands = self._synthetic_records("circo", {"circo": [("q1", "r1"), ("q2", "r2")]})
+        evidence, data = _paired(cfg, rows, cands)
+        groups = _groups(cfg, data)
+        h1, _ = _comparisons(cfg, data, evidence, groups)
+        self.assertEqual(h1[0]["primary_metric"], "mAP@5")
+        self.assertAlmostEqual(h1[0]["primary_delta"], 0.1)
+        diag = _diagnostics(cfg, data, evidence, groups)
+        self.assertEqual(diag[0]["n_queries"], 2)
+        self.assertEqual(diag[0]["P_diff_B4_M"], 2)
+        self.assertEqual(diag[0]["rewrite_regressed"], 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            posthoc(Path(tmp), cfg, rows, cands)
+            err_df = pd.read_csv(Path(tmp) / "posthoc/errors.csv")
+            self.assertIn("primary_metric", err_df.columns)
+            self.assertEqual(set(err_df["primary_metric"]), {"mAP@5"})
+            self.assertEqual(set(err_df["reason"]), {"correct"})
+            sub_df = pd.read_csv(Path(tmp) / "posthoc/subgroups.csv")
+            self.assertIn("P_primary", sub_df.columns)
+
+    def test_fig_quality_cost_uses_single_macro_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = [
+                {"group": "dress", "method": "P", "timing_source": "live", "seconds": 1.0, "metric": "R@10", "R@10": 0.4},
+                {"group": "shirt", "method": "P", "timing_source": "live", "seconds": 1.0, "metric": "R@10", "R@10": 0.5},
+                {"group": "toptee", "method": "P", "timing_source": "live", "seconds": 1.0, "metric": "R@10", "R@10": 0.6},
+                {"group": "macro", "method": "P", "timing_source": "live", "seconds": 1.0, "metric": "R@10", "R@10": 0.5},
+            ]
+            h1 = [{"scope": "all", "K_ge2": 1, "changed_M": 1, "changed_top": 0, "fixed": 0, "broken": 0}]
+            _figures(Path(tmp), h1, main, simulated=False)
+            self.assertTrue((Path(tmp) / "fig_quality_cost.png").is_file())
+
+    def test_authors_paired_emits_macro_for_fashioniq(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {"dataset": "fashioniq", "mode": "full", "split": "val", "seed": 17, "bootstrap": 100}
+            qs, labels, pools = [], [], {}
+            scored = []
+            for g in ("dress", "shirt", "toptee"):
+                pools[g] = [f"{g}_ref", f"{g}_t", f"{g}_d"]
+                qs.append({"id": g, "reference": f"{g}_ref", "instruction": "edit", "group": g})
+                labels.append({"id": g, "targets": [f"{g}_t"], "members": []})
+                scored.append({"id": g, "method": "P", "metrics": {"R@1": 1.0, "R@10": 1.0, "R@50": 1.0}})
+            for sub in ("lock", "replay"):
+                (root / sub).mkdir()
+            save_lines(root / "lock/queries.jsonl", qs)
+            save_lines(root / "lock/labels.jsonl", labels)
+            (root / "lock/pools.json").write_text(json.dumps(pools), encoding="utf-8")
+            ext_path = root / "ext.jsonl"
+            save_lines(
+                ext_path,
+                [
+                    {"id": g, "reference": f"{g}_ref", "ranking": [f"{g}_d", f"{g}_t"]}
+                    for g in ("dress", "shirt", "toptee")
+                ],
+            )
+            ctx = type("Ctx", (), {"root": root, "cfg": cfg})()
+            with patch("zscir.authors._scored", return_value=(scored, [])):
+                out = list(paired(ctx, ext_path))
+            aggs = {r["aggregation"] for r in out}
+            self.assertEqual(aggs, {"micro", "macro"})
+
+
+if __name__ == "__main__":
+    unittest.main()

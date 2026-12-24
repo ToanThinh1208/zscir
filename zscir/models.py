@@ -12,6 +12,7 @@ import numpy as np
 # Enforce a narrow input boundary for each call, especially blinded verification.
 _TASKS = {
     "initial": (1, {"instruction"}),
+    "initial_q0": (1, {"instruction"}),
     "rewrite": (4, {"instruction", "q0", "conditions"}),
     "nofb": (1, {"instruction", "q0", "conditions"}),
     "verify": (2, {"instruction", "conditions"}),
@@ -52,8 +53,8 @@ class Models:
             raise ValueError("This adapter implements NF4 with FP16 compute")
         if cfg["clip_batch"] < 1 or not 0 < cfg["min_pixels"] <= cfg["max_pixels"]:
             raise ValueError("Invalid image preprocessing configuration")
-        if not 1 <= cfg["max_new_tokens"] <= 384:
-            raise ValueError("Expected a generation limit in [1, 384]")
+        if not 1 <= cfg["max_new_tokens"] <= 512:
+            raise ValueError("Expected a generation limit in [1, 512]")
         for key in ("system", *_TASKS):
             if not isinstance(prompts.get(key), str) or not prompts[key].strip():
                 raise ValueError(f"Missing {key} prompt")

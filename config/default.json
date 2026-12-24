@@ -1,5 +1,5 @@
 {
-  "version": "zscir-v3.1-qwen7b",
+  "version": "zscir-v3.2-qwen7b",
   "seed": 17,
   "bootstrap": 10000,
   "random_seeds": 10,
@@ -20,7 +20,7 @@
     "compute_dtype": "float16",
     "min_pixels": 50176,
     "max_pixels": 401408,
-    "max_new_tokens": 384,
+    "max_new_tokens": 512,
     "double_quant": true
   }
 }

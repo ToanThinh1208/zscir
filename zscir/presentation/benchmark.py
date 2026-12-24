@@ -30,7 +30,7 @@ def pivot(main, cfg):
     frame = main.set_index(["method", "group"], verify_integrity=True)
     methods = pd.Index(main.method.unique(), name="method")
     groups = GROUPS.get(dataset, {"all": ""})
-    unknown = set(main.group) - set(groups) - ({"macro"} if dataset == "fashioniq" else set())
+    unknown = set(main.group) - set(groups) - ({"macro"} if dataset in ("fashioniq", "genecis") else set())
     if unknown:
         raise ValueError(f"Unknown groups: {unknown}")
 

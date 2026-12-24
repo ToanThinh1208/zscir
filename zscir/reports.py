@@ -67,8 +67,12 @@ def _groups(cfg, data):
     return dict(sorted(buckets.items()))
 
 
+def _primary_metric(cfg):
+    return _METRICS[cfg["dataset"]][0]
+
+
 def _means(cfg, data, groups, timings):
-    """Primary metric and method minus P, with a stratified FashionIQ macro row."""
+    """Primary metric and method minus P, with stratified FashionIQ/GeneCIS macro rows."""
     names = _METRICS[cfg["dataset"]]
     methods = list(data)
     p = methods.index("P")
@@ -80,9 +84,11 @@ def _means(cfg, data, groups, timings):
         refs = [data["P"][q]["reference"] for q in ids]
         samples.append(cluster_draws(diff, refs, rng, cfg["bootstrap"]))
         per_group.append((group, ids, scores.mean(axis=0)))
-    if cfg["dataset"] == "fashioniq" and len(groups) == 3:
-        # Each category has its own gallery. Resample within category, then average
-        # the three estimates with equal weights on every draw.
+    if (cfg["dataset"] == "fashioniq" and len(groups) == 3) or (
+        cfg["dataset"] == "genecis" and len(groups) == 4
+    ):
+        # Each category/task has its own gallery. Resample within group, then average
+        # the group estimates with equal weights on every draw.
         macro = np.mean([a for _, _, a in per_group], axis=0)
         per_group.append(("macro", list(data["P"]), macro))
         samples.append(np.mean(samples, axis=0))
@@ -125,12 +131,20 @@ def _hit(record):
     return record["metrics"]["R@1"]
 
 
+def _primary_score(cfg, record):
+    return record["metrics"][_primary_metric(cfg)]
+
+
 def _comparisons(cfg, data, evidence, groups):
-    """Within-query contrasts in R@1. H1 is P minus B4 on full CIRR val only."""
+    """Within-query contrasts in R@1 and dataset primary metric. H1 is P minus B4 on full CIRR val only."""
+    primary_name = _primary_metric(cfg)
     h1, ablation = [], []
     pairs = [(m, "P") for m in data if m != "P"]
     if "B0" in data and "B1" in data:
         pairs.append(("B0", "B1"))
+    for cand, base in (("P-v4", "B4"), ("P-v4", "P"), ("P-v4", "R4")):
+        if cand in data and base in data and (cand, base) not in pairs:
+            pairs.append((cand, base))
     pairs.append(("P", "B4"))
     for group, ids in groups.items():
         scopes = {"all": ids, "K>=2": [q for q in ids if evidence[q]["K"] >= 2]}
@@ -142,6 +156,18 @@ def _comparisons(cfg, data, evidence, groups):
                 )
                 draws = cluster_draws(diff, refs, cfg["seed"], cfg["bootstrap"])
                 low, high = np.quantile(draws, [0.025, 0.975], axis=0)
+                if primary_name == "R@1":
+                    pdiff, plow, phigh = diff, low, high
+                else:
+                    pdiff = np.array(
+                        [
+                            [_primary_score(cfg, data[m][q]) - _primary_score(cfg, data[b][q]) for m, b in pairs]
+                            for q in qs
+                        ],
+                        dtype=float,
+                    )
+                    pdraws = cluster_draws(pdiff, refs, cfg["seed"], cfg["bootstrap"])
+                    plow, phigh = np.quantile(pdraws, [0.025, 0.975], axis=0)
             for i, (m, b) in enumerate(pairs):
                 record = {
                     "dataset": cfg["dataset"],
@@ -151,11 +177,15 @@ def _comparisons(cfg, data, evidence, groups):
                     "method": m,
                     "baseline": b,
                     "metric": "R@1",
+                    "primary_metric": primary_name,
                     "n": len(qs),
                     "n_references": len(set(refs)),
                     "delta": None,
                     "ci_low": None,
                     "ci_high": None,
+                    "primary_delta": None,
+                    "primary_ci_low": None,
+                    "primary_ci_high": None,
                     "fixed": 0,
                     "broken": 0,
                     "M_hit_rate": None,
@@ -165,6 +195,9 @@ def _comparisons(cfg, data, evidence, groups):
                         delta=float(diff[:, i].mean()),
                         ci_low=float(low[i]),
                         ci_high=float(high[i]),
+                        primary_delta=float(pdiff[:, i].mean()),
+                        primary_ci_low=float(plow[i]),
+                        primary_ci_high=float(phigh[i]),
                         fixed=float(diff[:, i].clip(min=0).sum()),
                         broken=float((-diff[:, i]).clip(min=0).sum()),
                         M_hit_rate=fmean(data[m][q].get("M_hit") or 0 for q in qs),
@@ -189,7 +222,141 @@ def _comparisons(cfg, data, evidence, groups):
                     h1.append(record)
                 else:
                     ablation.append(record)
+
+    # Add stratified macro summary row for multi-group datasets (FashionIQ / GeneCIS).
+    expected_groups = {"fashioniq": 3, "genecis": 4}.get(cfg["dataset"])
+    if expected_groups and len(groups) == expected_groups:
+        primary_name = _primary_metric(cfg)
+        for target_list in (h1, ablation):
+            all_scope_rows = [r for r in target_list if r["scope"] == "all"]
+            pair_keys = list(dict.fromkeys((r["method"], r["baseline"]) for r in all_scope_rows))
+            for m, b in pair_keys:
+                g_rows = [r for r in all_scope_rows if r["method"] == m and r["baseline"] == b]
+                if len(g_rows) != expected_groups:
+                    continue
+                rng = np.random.default_rng(cfg["seed"])
+                r1_draws, p_draws = [], []
+                for g_ids in groups.values():
+                    refs = [data["P"][q]["reference"] for q in g_ids]
+                    d_r1 = np.array([_hit(data[m][q]) - _hit(data[b][q]) for q in g_ids], dtype=float)
+                    r1_draws.append(cluster_draws(d_r1, refs, rng, cfg["bootstrap"])[:, 0])
+                    if primary_name == "R@1":
+                        p_draws.append(r1_draws[-1])
+                    else:
+                        d_p = np.array(
+                            [_primary_score(cfg, data[m][q]) - _primary_score(cfg, data[b][q]) for q in g_ids],
+                            dtype=float,
+                        )
+                        p_draws.append(cluster_draws(d_p, refs, rng, cfg["bootstrap"])[:, 0])
+                m_r1 = np.mean(r1_draws, axis=0)
+                m_p = np.mean(p_draws, axis=0)
+                lo, hi = np.quantile(m_r1, [0.025, 0.975])
+                plo, phi = np.quantile(m_p, [0.025, 0.975])
+                macro_rec = {
+                    "dataset": cfg["dataset"],
+                    "mode": cfg["mode"],
+                    "group": "macro",
+                    "scope": "all",
+                    "method": m,
+                    "baseline": b,
+                    "metric": "R@1",
+                    "primary_metric": primary_name,
+                    "n": sum(r["n"] for r in g_rows),
+                    "n_references": sum(r["n_references"] for r in g_rows),
+                    "delta": float(fmean(r["delta"] for r in g_rows)),
+                    "ci_low": float(lo),
+                    "ci_high": float(hi),
+                    "primary_delta": float(fmean(r["primary_delta"] for r in g_rows)),
+                    "primary_ci_low": float(plo),
+                    "primary_ci_high": float(phi),
+                    "fixed": float(sum(r["fixed"] for r in g_rows)),
+                    "broken": float(sum(r["broken"] for r in g_rows)),
+                    "M_hit_rate": float(fmean(r["M_hit_rate"] for r in g_rows)),
+                }
+                if (m, b) == ("P", "B4"):
+                    n_tot = macro_rec["n"]
+                    macro_rec.update(
+                        K_ge2=sum(r["K_ge2"] for r in g_rows),
+                        changed_M=sum(r["changed_M"] for r in g_rows),
+                        changed_top=sum(r["changed_top"] for r in g_rows),
+                        changed_M_rate=sum(r["changed_M"] for r in g_rows) / n_tot if n_tot else None,
+                        changed_top_rate=sum(r["changed_top"] for r in g_rows) / n_tot if n_tot else None,
+                        oracle_M_only=float(fmean(r["oracle_M_only"] for r in g_rows)),
+                    )
+                target_list.append(macro_rec)
     return h1, ablation
+
+
+def _diagnostics(cfg, data, evidence, groups):
+    """Per-group pipeline funnel, error breakdown, selector activation and oracle coverage."""
+    primary_name = _primary_metric(cfg)
+    has_b0_b1 = "B0" in data and "B1" in data
+    buckets = list(groups.items())
+    if len(groups) > 1:
+        buckets.append(("overall", sorted(data["P"])))
+    rows = []
+    for group, ids in buckets:
+        n = len(ids)
+        if not n:
+            continue
+        err_initial = sum(evidence[q].get("error") == "initial" for q in ids)
+        err_empty_c = sum(evidence[q].get("error") == "empty" for q in ids)
+        err_empty_d = sum(not evidence[q].get("D") for q in ids)
+        err_rewrite = sum(evidence[q].get("error") == "rewrite" for q in ids)
+        err_verify = sum(data["P"][q].get("error") == "verify" for q in ids)
+        valid_pipeline = sum(
+            evidence[q].get("error") not in ("initial", "empty", "rewrite") for q in ids
+        )
+        a_ne_f = sum(evidence[q].get("A") != evidence[q].get("F") for q in ids)
+        k_ge1 = sum(evidence[q].get("K", 0) >= 1 for q in ids)
+        k_ge2 = sum(evidence[q].get("K", 0) >= 2 for q in ids)
+        k_ge2_d = sum(evidence[q].get("K", 0) >= 2 and bool(evidence[q].get("D")) for q in ids)
+        p_diff_m = sum(data["P"][q]["M"] != data["B4"][q]["M"] for q in ids)
+        p_diff_top = sum(data["P"][q]["top"] != data["B4"][q]["top"] for q in ids)
+        oracle_afm = sum(
+            bool(data["P"][q].get("endpoint_hit") or data["P"][q].get("target_in_M")) for q in ids
+        )
+        oracle_m_only = sum(
+            bool(data["P"][q].get("target_in_M") and not data["P"][q].get("endpoint_hit")) for q in ids
+        )
+        helped = regressed = 0
+        if has_b0_b1:
+            for q in ids:
+                s0 = _primary_score(cfg, data["B0"][q])
+                s1 = _primary_score(cfg, data["B1"][q])
+                if s1 > s0:
+                    helped += 1
+                elif s1 < s0:
+                    regressed += 1
+        rows.append(
+            {
+                "dataset": cfg["dataset"],
+                "mode": cfg["mode"],
+                "group": group,
+                "primary_metric": primary_name,
+                "n_queries": n,
+                "err_initial": err_initial,
+                "err_initial_rate": err_initial / n,
+                "err_empty_C": err_empty_c,
+                "err_empty_D": err_empty_d,
+                "err_empty_D_rate": err_empty_d / n,
+                "err_rewrite": err_rewrite,
+                "err_verify": err_verify,
+                "valid_pipeline": valid_pipeline,
+                "A_ne_F": a_ne_f,
+                "K_ge1": k_ge1,
+                "K_ge2": k_ge2,
+                "K_ge2_and_D_gt0": k_ge2_d,
+                "P_diff_B4_M": p_diff_m,
+                "P_diff_B4_top": p_diff_top,
+                "oracle_A_F_M": oracle_afm,
+                "oracle_A_F_M_rate": oracle_afm / n,
+                "oracle_M_only": oracle_m_only,
+                "rewrite_helped": helped if has_b0_b1 else None,
+                "rewrite_regressed": regressed if has_b0_b1 else None,
+            }
+        )
+    return rows
 
 
 def _vlm_counts(verdicts):
@@ -296,7 +463,14 @@ def _figures(folder, h1, main, simulated):
     fig.savefig(folder / "fig_selection.png", dpi=150)
     fig = Figure(figsize=(9, 5), layout="constrained")
     ax = fig.subplots()
-    timed = [r for r in main if r["timing_source"] == "live" and r["seconds"]]
+    all_timed = [r for r in main if r["timing_source"] == "live" and r["seconds"]]
+    if any(r["group"] == "macro" for r in all_timed):
+        timed = [r for r in all_timed if r["group"] == "macro"]
+    elif all_timed:
+        target_group = all_timed[0]["group"]
+        timed = [r for r in all_timed if r["group"] == target_group]
+    else:
+        timed = []
     for r in timed:
         dominated = any(
             t["group"] == r["group"] and t["seconds"] < r["seconds"] and t[t["metric"]] > r[r["metric"]]
@@ -317,15 +491,18 @@ def export(root, cfg, rows, candidates, verdicts, h2, cost):
     timings = {r["method"]: r for r in cost}
     main = _means(cfg, data, groups, timings)
     h1, ablations = _comparisons(cfg, data, evidence, groups)
+    diagnostics = _diagnostics(cfg, data, evidence, groups)
     counts = _vlm_counts(verdicts)
     n = len(evidence)
     summary = _conclusions(cfg, n, h1[0], h2, ablations, timings)
     summary.update(
         n=n,
+        primary_metric=_primary_metric(cfg),
         **counts,
         n_ge3=sum(len(e["conditions"]) >= 3 for e in candidates),
         empty_D=sum(not e["D"] for e in candidates),
         human=h2["status"],
+        diagnostics=diagnostics[-1] if diagnostics else {},
     )
     report = root / "report"
     dest = report / "tables"
@@ -344,7 +521,13 @@ def export(root, cfg, rows, candidates, verdicts, h2, cost):
         }
         save(root / "pilot_decision.json", decision)
         summary["pilot_decision"] = decision
-    for name, records in (("main", main), ("h1", h1), ("ablation", ablations), ("cost", cost)):
+    for name, records in (
+        ("main", main),
+        ("h1", h1),
+        ("ablation", ablations),
+        ("cost", cost),
+        ("diagnostics", diagnostics),
+    ):
         if records:
             table(dest / f"table_{name}.csv", records)
     table(
@@ -396,9 +579,15 @@ def export(root, cfg, rows, candidates, verdicts, h2, cost):
         )
         for r in h1:
             if r["scope"] == "all":
+                p_note = ""
+                if r.get("primary_metric") and r["primary_metric"] != "R@1":
+                    p_note = (
+                        f"Δ{r['primary_metric']} P − B4 là {r['primary_delta']:.2%}, "
+                        f"CI 95% [{r['primary_ci_low']:.2%}, {r['primary_ci_high']:.2%}]. "
+                    )
                 print(
                     f"Nhóm {r['group']} có {r['changed_M']} lần đổi M và {r['changed_top']} lần đổi ảnh đầu. "
-                    f"ΔR@1 P − B4 là {r['delta']:.2%}, CI 95% [{r['ci_low']:.2%}, {r['ci_high']:.2%}].\n",
+                    f"{p_note}ΔR@1 P − B4 là {r['delta']:.2%}, CI 95% [{r['ci_low']:.2%}, {r['ci_high']:.2%}].\n",
                     file=f,
                 )
         if "pilot_decision" in summary:
@@ -411,9 +600,13 @@ def posthoc(root, cfg, rows, candidates):
     evidence, data = _paired(cfg, rows, candidates)
     dest = root / "posthoc"
     errors, groups, gates = [], [], []
+    primary_name = _primary_metric(cfg)
     for i, p in data["P"].items():
         e = evidence[i]
-        if _hit(p):
+        p_score = _primary_score(cfg, p)
+        p_correct = bool(p_score > 0)
+        r1_hit = bool(_hit(p))
+        if p_correct if primary_name != "R@1" else r1_hit:
             reason = "correct"
         elif p["error"]:
             reason = "inference_error"
@@ -428,6 +621,10 @@ def posthoc(root, cfg, rows, candidates):
             dict(
                 id=i,
                 reason=reason,
+                primary_metric=primary_name,
+                primary_score=p_score,
+                primary_correct=p_correct,
+                r1_hit=r1_hit,
                 missed_by_gate=bool(gate.get("skip") and _hit(p) and not p["A_hit"]),
                 group=p["group"],
                 K=e["K"],
@@ -452,6 +649,9 @@ def posthoc(root, cfg, rows, candidates):
                     group=group,
                     scope=name,
                     n=len(subset),
+                    primary_metric=primary_name,
+                    P_primary=fmean(_primary_score(cfg, data["P"][i]) for i in subset) if subset else None,
+                    B4_primary=fmean(_primary_score(cfg, data["B4"][i]) for i in subset) if subset else None,
                     P=fmean(_hit(data["P"][i]) for i in subset) if subset else None,
                     B4=fmean(_hit(data["B4"][i]) for i in subset) if subset else None,
                 )
