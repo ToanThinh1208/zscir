@@ -28,7 +28,14 @@ METHODS = {
     "Fixed",
     "Grid",
     "RRF",
+    "P-v4",
+    "P-v4-ref",
+    "P-v4-rerank",
+    "P-v4-clip-tie",
+    "P-v4-nodrift",
 }
+
+V4_METHODS = {"P-v4", "P-v4-ref", "P-v4-rerank", "P-v4-clip-tie", "P-v4-nodrift"}
 
 
 def _rrf(ids, a, b):
@@ -72,6 +79,131 @@ def _candidates(method, ids, a, b, A, F, intervals, probabilities, beta, gamma, 
     return (ordered if method == "P-all" else ordered[:1]), fallback
 
 
+def _rank_v4(
+    method,
+    ids,
+    a,
+    b,
+    probabilities,
+    verify,
+    *,
+    gamma=0.05,
+    a_ref=None,
+    b_ref=None,
+    drift_cos=1.0,
+    v4_cfg=None,
+    intervals=None,
+    error=None,
+):
+    cfg = v4_cfg or {}
+    pool_k = int(cfg.get("pool_k", 25))
+    eta_g = float(cfg.get("eta_g", 0.15))
+    eta_l = float(cfg.get("eta_l", 0.20))
+    verify_top = int(cfg.get("verify_top", 3))
+    drift_floor = float(cfg.get("drift_floor", 0.70))
+    unclear_penalty = float(cfg.get("unclear_penalty", 0.25))
+
+    a_use = path.vector(ids, a_ref if a_ref is not None else a)
+    verdicts = {}
+    generation_calls, generation_images = 1, 1
+    chosen = None
+    warnings = []
+
+    def finish(ranking, weight, reason):
+        return {
+            "ranking": ranking,
+            "top": ranking[0],
+            "M": chosen,
+            "lambda": weight,
+            "reason": ",".join(warnings + [reason]),
+            "verified": list(verdicts),
+            "calls": generation_calls + len(verdicts),
+            "images": generation_images + 2 * len(verdicts),
+        }
+
+    if error in ("initial", "empty"):
+        return finish(path.order(ids, a_use), 0.0, error)
+
+    generation_calls += 1
+    generation_images += 1 + min(len(ids), 3)
+    if error == "rewrite":
+        return finish(path.order(ids, a_use), 0.0, error)
+
+    b_use = path.vector(ids, b_ref if b_ref is not None else b)
+    top2 = np.partition(a_use, -2)[-2:] if len(a_use) > 1 else [0.0, 0.0]
+    gap = float(top2[-1] - top2[-2])
+    base_scores, lambda_w = selector.adaptive_base_scores(
+        a_use,
+        b_use,
+        drift_cos=drift_cos,
+        gap=gap,
+        drift_floor=drift_floor,
+        use_drift_guard=(method != "P-v4-nodrift"),
+    )
+    base_order = path.order(ids, base_scores)
+    if method == "P-v4-ref":
+        return finish(base_order, lambda_w, "v4_ref_only")
+
+    A, F = path.winner(ids, a_use), path.winner(ids, b_use)
+    entries = path.candidate_union(ids, a_use, b_use, k=pool_k, intervals=intervals)
+    base_map = {name: float(score) for name, score in zip(ids, base_scores)}
+    evidence = probabilities([A] + [r["id"] for r in entries])
+    reranked = selector.score_pool(
+        entries,
+        A,
+        evidence,
+        base_map,
+        eta_g=eta_g,
+        eta_l=eta_l,
+        gamma=gamma,
+        use_attr=True,
+    )
+    if not evidence or A not in evidence or len(evidence[A]) == 0:
+        warnings.append("empty_D")
+    pool_order = [r["id"] for r in reranked]
+    pool_set = set(pool_order)
+    full_reranked = pool_order + [i for i in base_order if i not in pool_set]
+    chosen = next((i for i in pool_order if i not in (A, F)), pool_order[0] if pool_order else None)
+    if method == "P-v4-rerank":
+        return finish(full_reranked, lambda_w, "v4_rerank_only")
+
+    rerank_map = dict(base_map)
+    for row in reranked:
+        rerank_map[row["id"]] = float(row["S_rerank"])
+
+    # Select up to verify_top unique high-priority candidates for VLM verification.
+    verify_targets = []
+    for cand in [A, *pool_order[:verify_top], F]:
+        if cand not in verify_targets:
+            verify_targets.append(cand)
+        if len(verify_targets) >= max(1, verify_top):
+            break
+
+    def check(image, role):
+        if image not in verdicts:
+            verdicts[image] = verify(image)
+            if not selector.valid_verdict(verdicts[image], verdicts.get(A)):
+                warnings.append(f"invalid_{role}")
+        return verdicts[image]
+
+    for idx, cand in enumerate(verify_targets):
+        role = "A" if cand == A else ("F" if cand == F else f"M{idx}")
+        check(cand, role)
+
+    tie_scores = base_map if method == "P-v4-clip-tie" else rerank_map
+    winner, reason = selector.accept_v4(
+        A,
+        verify_targets,
+        verdicts,
+        tie_scores,
+        unclear_penalty=unclear_penalty,
+    )
+    if winner != A:
+        chosen = winner
+    final_ranking = [winner] + [i for i in full_reranked if i != winner]
+    return finish(final_ranking, lambda_w, reason)
+
+
 def rank(
     method,
     ids,
@@ -87,6 +219,10 @@ def rank(
     skip=False,
     intervals=None,
     error=None,
+    a_ref=None,
+    b_ref=None,
+    drift_cos=1.0,
+    v4_cfg=None,
 ):
     """Run one method on one reference-free gallery, without target labels.
 
@@ -101,6 +237,22 @@ def rank(
         raise ValueError(f"Unknown generation fallback {error}")
     if len(set(ids)) != len(ids):
         raise ValueError("Duplicate gallery IDs")
+    if method in V4_METHODS:
+        return _rank_v4(
+            method,
+            ids,
+            a,
+            b,
+            probabilities,
+            verify,
+            gamma=gamma,
+            a_ref=a_ref,
+            b_ref=b_ref,
+            drift_cos=drift_cos,
+            v4_cfg=v4_cfg,
+            intervals=intervals,
+            error=error,
+        )
     a = path.vector(ids, a)
     verdicts = {}
     generation_calls, generation_images = 1, 1

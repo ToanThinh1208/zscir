@@ -27,7 +27,12 @@
       "P-noV",
       "Fixed",
       "Grid",
-      "RRF"
+      "RRF",
+      "P-v4",
+      "P-v4-ref",
+      "P-v4-rerank",
+      "P-v4-clip-tie",
+      "P-v4-nodrift"
     ],
     "smoke": [
       "R0-image",
@@ -56,7 +61,12 @@
       "P-noV",
       "Fixed",
       "Grid",
-      "RRF"
+      "RRF",
+      "P-v4",
+      "P-v4-ref",
+      "P-v4-rerank",
+      "P-v4-clip-tie",
+      "P-v4-nodrift"
     ],
     "dev": [
       "R0-image",
@@ -85,7 +95,12 @@
       "P-noV",
       "Fixed",
       "Grid",
-      "RRF"
+      "RRF",
+      "P-v4",
+      "P-v4-ref",
+      "P-v4-rerank",
+      "P-v4-clip-tie",
+      "P-v4-nodrift"
     ],
     "pilot": [
       "R0-image",
@@ -114,7 +129,12 @@
       "P-noV",
       "Fixed",
       "Grid",
-      "RRF"
+      "RRF",
+      "P-v4",
+      "P-v4-ref",
+      "P-v4-rerank",
+      "P-v4-clip-tie",
+      "P-v4-nodrift"
     ]
   },
   "full": {
@@ -138,7 +158,8 @@
       "P-L",
       "P-W",
       "P-count",
-      "P-all"
+      "P-all",
+      "P-v4"
     ],
     "circo": [
       "R0-image",
@@ -155,7 +176,8 @@
       "P",
       "P-stop",
       "P-gate",
-      "P-random"
+      "P-random",
+      "P-v4"
     ],
     "fashioniq": [
       "R0-image",
@@ -172,7 +194,8 @@
       "P",
       "P-stop",
       "P-gate",
-      "P-random"
+      "P-random",
+      "P-v4"
     ],
     "genecis": [
       "R0-image",
@@ -182,7 +205,8 @@
       "B1",
       "B2",
       "B4",
-      "P"
+      "P",
+      "P-v4"
     ]
   },
   "extended": {
@@ -193,21 +217,38 @@
       "P-noV",
       "Fixed",
       "Grid",
-      "RRF"
+      "RRF",
+      "P-v4-ref",
+      "P-v4-rerank",
+      "P-v4-clip-tie",
+      "P-v4-nodrift"
     ],
     "circo": [
       "P-G",
       "P-L",
       "P-W",
-      "P-count"
+      "P-count",
+      "P-v4-ref",
+      "P-v4-rerank",
+      "P-v4-clip-tie",
+      "P-v4-nodrift"
     ],
     "fashioniq": [
       "P-G",
       "P-L",
       "P-W",
-      "P-count"
+      "P-count",
+      "P-v4-ref",
+      "P-v4-rerank",
+      "P-v4-clip-tie",
+      "P-v4-nodrift"
     ],
-    "genecis": []
+    "genecis": [
+      "P-v4-ref",
+      "P-v4-rerank",
+      "P-v4-clip-tie",
+      "P-v4-nodrift"
+    ]
   },
   "live": {
     "first": [
@@ -216,7 +257,8 @@
       "B4",
       "P",
       "P-stop",
-      "P-all"
+      "P-all",
+      "P-v4"
     ],
     "repeats": 3,
     "warmup": 10

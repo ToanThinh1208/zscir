@@ -1,5 +1,5 @@
 {
-  "version": "zscir-v3.2-qwen7b",
+  "version": "zscir-v4.0-qwen7b",
   "seed": 17,
   "bootstrap": 10000,
   "random_seeds": 10,
@@ -7,6 +7,15 @@
   "tau": 0.02,
   "beta": 1.0,
   "gamma": 0.05,
+  "v4": {
+    "alpha": 0.8,
+    "pool_k": 25,
+    "eta_g": 0.15,
+    "eta_l": 0.2,
+    "verify_top": 3,
+    "drift_floor": 0.7,
+    "unclear_penalty": 0.25
+  },
   "model": {
     "clip_model": "ViT-B-32",
     "clip_pretrained": "laion2b_s34b_b79k",

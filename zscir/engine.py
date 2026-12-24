@@ -132,6 +132,11 @@ class QuerySession:
         else:
             t0, a = self.scores_for(q0)
         self.scores.update(t0=t0, a=a)
+        alpha = float((self.cfg.get("v4") or {}).get("alpha", 0.8))
+        q0_ref = clip_slerp.slerp(self.ref_vector, t0, alpha)
+        a_ref = self.scores_for_vector(q0_ref)
+        self.scores["a_ref"] = a_ref
+        ref_t0_cos = float(np.clip(np.dot(self.ref_vector, t0), -1.0, 1.0))
         ranked = path.order(self.ids, a)
         top = np.partition(a, -2)[-2:] if len(a) > 1 else [0.0, 0.0]
         self.evidence.update(
@@ -142,6 +147,7 @@ class QuerySession:
             A=ranked[0],
             feedback=ranked[:3],
             gap=float(top[-1] - top[-2]),
+            ref_t0_cos=ref_t0_cos,
             error=error,
             failures=self.errors,
             error_details=self.error_details,
@@ -178,13 +184,27 @@ class QuerySession:
         s = self.scores
         t1, b = (s["t0"], s["a"]) if error else self.scores_for(q1)
         s[prefix + "b"], s[prefix + "t1"] = b, t1
+        if error:
+            s[prefix + "b_ref"] = s.get("a_ref", s["a"])
+        else:
+            alpha = float((self.cfg.get("v4") or {}).get("alpha", 0.8))
+            q1_ref = clip_slerp.slerp(self.ref_vector, t1, alpha)
+            s[prefix + "b_ref"] = self.scores_for_vector(q1_ref)
+        drift_cos = float(np.clip(np.dot(np.asarray(s["t0"], dtype=np.float64), np.asarray(t1, dtype=np.float64)), -1.0, 1.0))
+        ref_t1_cos = float(np.clip(np.dot(self.ref_vector, np.asarray(t1, dtype=np.float64)), -1.0, 1.0))
         start = perf_counter()
         intervals = path.intermediates(self.ids, s["a"], b) if need_path else None
         if intervals:
             check_midpoints(self.ids, s["a"], b, intervals)
         self.add_time("path_seconds", start)
         item.update(
-            q1=q1, error=error, intervals=intervals, K=len(intervals or []), F=path.winner(self.ids, b)
+            q1=q1,
+            error=error,
+            intervals=intervals,
+            K=len(intervals or []),
+            F=path.winner(self.ids, b),
+            drift_cos=drift_cos,
+            ref_t1_cos=ref_t1_cos,
         )
         if nofb:
             info["nofb"] = item
@@ -289,6 +309,10 @@ class QuerySession:
                 skip=self.skip(method, random_skip),
                 intervals=item.get("intervals"),
                 error=error,
+                a_ref=scores.get("a_ref"),
+                b_ref=scores.get("nofb_b_ref" if method == "P-noFB" else "b_ref"),
+                drift_cos=item.get("drift_cos", 1.0),
+                v4_cfg=self.cfg.get("v4"),
             )
         self.add_time("ranking_inclusive_seconds", start)
         result["skip"] = result["reason"] == "skip"

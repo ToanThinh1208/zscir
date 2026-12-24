@@ -17,7 +17,7 @@ class Project(unittest.TestCase):
 
     def test_demo(self):
         ctx = self.ctx
-        self.assertEqual(p.run_methods(ctx), 135)
+        self.assertEqual(p.run_methods(ctx), 150)
         self.assertFalse((ctx.root / "replay/scored.jsonl").exists())
         p.evaluate(ctx)
         report = p.verify_export(ctx)

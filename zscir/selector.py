@@ -87,3 +87,111 @@ def accept(A, F, middle_ids, verdicts, *, count_only=False):
         if len(proven) > size and (count_only or held < proven):
             best, size = i, len(proven)
     return best
+
+
+def adaptive_base_scores(
+    a, b, *, drift_cos: float = 1.0, gap: float = 0.0, drift_floor: float = 0.70, use_drift_guard: bool = True
+) -> tuple[np.ndarray, float]:
+    """Blend initial and rewritten scores while dampening rewrite weight on semantic drift."""
+    a_arr = np.asarray(a, dtype=np.float64)
+    b_arr = np.asarray(b, dtype=np.float64)
+    if not use_drift_guard:
+        weight = 0.5
+    else:
+        low = drift_floor - 0.30
+        drift_factor = float(np.clip((float(drift_cos) - low) / 0.30, 0.0, 1.0))
+        conf_factor = 1.0 / (1.0 + max(0.0, float(gap)) * 10.0)
+        weight = 0.5 * drift_factor * conf_factor
+    return (1.0 - weight) * a_arr + weight * b_arr, float(weight)
+
+
+def score_pool(
+    entries: list[dict],
+    A: str,
+    probabilities: Mapping,
+    base_map: Mapping[str, float],
+    *,
+    eta_g: float = 0.15,
+    eta_l: float = 0.20,
+    gamma: float = 0.05,
+    use_attr: bool = True,
+) -> list[dict]:
+    """Rerank an arbitrary Top-K candidate pool using base retrieval + attribute utility."""
+    if not entries:
+        return []
+    has_probs = bool(use_attr and probabilities and A in probabilities and len(probabilities[A]) > 0)
+    p_a = np.asarray(probabilities[A], dtype=np.float64) if has_probs else None
+    out = []
+    for row in entries:
+        cid = row["id"]
+        base = float(base_map[cid])
+        width = float(row.get("width", 0.0))
+        if has_probs and cid in probabilities:
+            p_i = np.asarray(probabilities[cid], dtype=np.float64)
+            delta = p_i - p_a
+            gain = float(((1.0 - p_a) * np.maximum(0.0, delta)).mean())
+            loss = float((p_a * np.maximum(0.0, -delta)).mean())
+            score = base + eta_g * gain - eta_l * loss + gamma * width
+            out.append(dict(row, base=base, G=gain, L=loss, S_rerank=float(score)))
+        else:
+            score = base + gamma * width
+            out.append(dict(row, base=base, G=None, L=None, S_rerank=float(score)))
+    return sorted(out, key=lambda r: (-r["S_rerank"], -r["base"], r["id"]))
+
+
+def accept_v4(
+    A: str,
+    candidate_ids: list[str],
+    verdicts: Mapping,
+    tie_scores: Mapping[str, float],
+    *,
+    count_only: bool = False,
+    unclear_penalty: float = 0.25,
+) -> tuple[str, str]:
+    """Preservation-aware acceptance with continuous tie-breaking.
+
+    1. Reject candidates that flip any condition passed by A into 'fail'.
+    2. Prefer higher verified pass count (penalizing 'unclear').
+    3. Break ties using tie_scores (e.g. S_rerank or S_base) instead of blindly keeping A.
+    """
+    ordered = list(dict.fromkeys([A, *candidate_ids]))
+    reference = verdicts.get(A)
+    if not valid_verdict(reference):
+        valid_candidates = [i for i in ordered if valid_verdict(verdicts.get(i))]
+        if not valid_candidates:
+            return A, "retain_A"
+        best = max(valid_candidates, key=lambda i: (float(tie_scores.get(i, -1e9)), i != A, i))
+        return best, "retain_A" if best == A else "v4_verified_fallback"
+
+    held = {k for k, v in reference.items() if v == "pass"}
+    a_pass_count = len(held)
+    best_id = A
+    best_key = None
+
+    for i in ordered:
+        labels = verdicts.get(i)
+        if not valid_verdict(labels, reference):
+            continue
+        proven = {k for k, v in labels.items() if v == "pass"}
+        failed = {k for k, v in labels.items() if v == "fail"}
+        unclear = {k for k, v in labels.items() if v == "unclear"}
+        if not count_only and i != A:
+            # Strict preservation: never turn a condition A passed into a visible violation.
+            if held & failed:
+                continue
+        key = (
+            len(proven),
+            -len(failed),
+            -float(unclear_penalty) * len(unclear),
+            float(tie_scores.get(i, -1e9)),
+        )
+        if best_key is None or key > best_key:
+            best_key = key
+            best_id = i
+
+    if best_id == A:
+        return A, "retain_A"
+    best_pass = sum(v == "pass" for v in verdicts[best_id].values())
+    if best_pass > a_pass_count:
+        return best_id, "v4_verified_improve"
+    return best_id, "v4_verified_tiebreak"

@@ -93,3 +93,23 @@ def grid_intermediates(ids: Sequence[str], a, b) -> list[dict]:
         {"id": ids[i], "left": values[0], "right": values[-1], "width": len(values) / 101}
         for i, values in wins.items()
     ]
+
+
+def candidate_union(
+    ids: Sequence[str], a, b, *, k: int = 25, intervals: list[dict] | None = None
+) -> list[dict]:
+    """Unified v4.0 candidate pool: Top-K(a) | Top-K(b) | Envelope(a, b).
+
+    Works even when endpoints agree (A == F) or K < 2, and naturally caps at len(ids).
+    """
+    a, b = vector(ids, a), vector(ids, b)
+    limit = max(1, min(int(k), len(ids)))
+    top_a = order(ids, a)[:limit]
+    top_b = order(ids, b)[:limit]
+    env = intermediates(ids, a, b) if intervals is None else intervals
+    widths = {row["id"]: float(row.get("width", 0.0)) for row in env}
+    merged = sorted(set(top_a) | set(top_b) | set(widths))
+    return [
+        {"id": name, "width": widths.get(name, 0.0), "in_envelope": name in widths}
+        for name in merged
+    ]
