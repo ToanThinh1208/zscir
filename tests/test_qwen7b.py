@@ -178,3 +178,14 @@ class Qwen7B(unittest.TestCase):
             self.assertEqual(template, {"verdicts": {key: "LABEL" for key in ids}})
             self.assertNotIn('"c2"', prompt)
             self.assertNotIn('"c1":"pass"', prompt)
+
+    def test_initial_conditions_message_includes_edit_and_q0(self):
+        messages = self.model._messages(
+            "initial_conditions",
+            [None],
+            {"instruction": "make it blue", "q0": "a blue car"},
+        )
+        prompt = messages[1]["content"][-1]["text"]
+        self.assertIn('Requested visual edit: "make it blue"', prompt)
+        self.assertIn('"q0": "a blue car"', prompt)
+        self.assertIn('"conditions"', prompt)

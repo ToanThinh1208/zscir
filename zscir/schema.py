@@ -48,6 +48,12 @@ _EVIDENCE_STOPWORDS = frozenset({
     "showing", "shown", "image", "picture", "photo", "scene", "object",
 })
 _NEGATION_TOKENS = frozenset({"no", "not", "without", "none", "absent", "remove", "removed", "missing"})
+_ABSTRACT_SUBJECTS = frozenset({
+    "color", "colour", "brightness", "lighting", "location", "viewpoint",
+    "angle", "perspective", "setting", "style", "composition", "position",
+    "count", "number", "visibility", "appearance",
+})
+_PAIR_FRAME_STOPWORDS = _EVIDENCE_STOPWORDS - frozenset({"image", "picture", "photo", "scene", "object"})
 
 
 def _unique(pairs):
@@ -204,6 +210,25 @@ def _match_subject_predicates(p1: str, p2: str, variants: set[str]) -> tuple[str
     return None
 
 
+def _match_with_variants(phrases: list[str], variants: set[str]) -> tuple[str, str] | None:
+    predicates = _match_subject_predicates(phrases[0], phrases[1], variants)
+    if predicates is not None:
+        return predicates
+    # Handle mid-phrase subject with identical outer frame, e.g.:
+    # "green car on road" vs "black car on road" -> stripped contains "car", diff is ("green", "black").
+    t1, t2, stripped = _strip_common_frame(phrases[0], phrases[1])
+    predicates = _match_subject_predicates(t1, t2, variants)
+    if predicates is None and t1 and t2:
+        stripped_set = set(stripped)
+        subj_in_frame = any(v in stripped_set or (len(v.split()) > 1 and v in " ".join(stripped)) for v in variants)
+        subj_in_both = any(re.search(rf"\b{re.escape(v)}\b", t1) for v in variants) and any(
+            re.search(rf"\b{re.escape(v)}\b", t2) for v in variants
+        )
+        if subj_in_frame or (subj_in_both and (t1 in variants or t2 in variants)):
+            predicates = (t1, t2)
+    return predicates
+
+
 def _pair(c, subject):
     """Screen for a minimal contrast. Semantic validity still needs dev review."""
     try:
@@ -218,19 +243,17 @@ def _pair(c, subject):
     if phrases[0] == phrases[1]:
         return None, None
 
-    predicates = _match_subject_predicates(phrases[0], phrases[1], variants)
+    predicates = _match_with_variants(phrases, variants)
     if predicates is None:
-        # Handle mid-phrase subject with identical outer frame, e.g.:
-        # "green car on road" vs "black car on road" -> stripped contains "car", diff is ("green", "black").
-        t1, t2, stripped = _strip_common_frame(phrases[0], phrases[1])
-        predicates = _match_subject_predicates(t1, t2, variants)
-        if predicates is None and t1 and t2:
-            stripped_set = set(stripped)
-            subj_in_frame = any(v in stripped_set or (len(v.split()) > 1 and v in " ".join(stripped)) for v in variants)
-            subj_in_both = any(re.search(rf"\b{re.escape(v)}\b", t1) for v in variants) and any(
-                re.search(rf"\b{re.escape(v)}\b", t2) for v in variants
-            )
-            if subj_in_frame or (subj_in_both and (t1 in variants or t2 in variants)):
+        base = _strip_article(_fold(subject).strip(" .!?"))
+        words = base.split()
+        # Head-noun fallback for multi-word subjects (e.g. "fire hydrant" -> "hydrant").
+        if len(words) >= 2 and len(words[-1]) >= 3 and words[-1] not in _PAIR_FRAME_STOPWORDS:
+            predicates = _match_with_variants(phrases, _subject_variants(words[-1]))
+        # Abstract scene/property subject fallback (requires a concrete shared noun frame).
+        if predicates is None and (base in _ABSTRACT_SUBJECTS or (words and words[-1] in _ABSTRACT_SUBJECTS)):
+            t1, t2, stripped = _strip_common_frame(phrases[0], phrases[1])
+            if t1 and t2 and any(len(w) >= 3 and w not in _PAIR_FRAME_STOPWORDS for w in stripped):
                 predicates = (t1, t2)
     if predicates is None:
         return None, None
@@ -293,12 +316,8 @@ def _evidence_grounded(evidence: str, instruction: str, obj: str = "") -> tuple[
     return True, True
 
 
-def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict], dict]:
-    """Parse initial output, decoupling q0 validity from conditions and recording diagnostics."""
-    obj = _load_json_object(raw, strict_body=False)
-    extra_keys = sorted(set(obj) - {"q0", "conditions"})
-    q0 = _string(obj.get("q0"))
-    diagnostics = {
+def _new_diagnostics(extra_keys: list[str]) -> dict:
+    return {
         "total_raw": 0,
         "kept": 0,
         "dropped_fields": 0,
@@ -312,10 +331,12 @@ def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict],
         "extra_top_keys": extra_keys,
         "missing_conditions_list": False,
     }
-    raw_conditions = obj.get("conditions")
+
+
+def _parse_conditions_list(raw_conditions, instruction: str, diagnostics: dict) -> list[dict]:
     if not isinstance(raw_conditions, list):
         diagnostics["missing_conditions_list"] = True
-        return q0, [], diagnostics
+        return []
 
     diagnostics["total_raw"] = len(raw_conditions)
     conditions, seen = [], set()
@@ -363,7 +384,37 @@ def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict],
             diagnostics["dropped_pairs"] += 1
         conditions.append(c)
     diagnostics["kept"] = len(conditions)
+    return conditions
+
+
+def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict], dict]:
+    """Parse initial output, decoupling q0 validity from conditions and recording diagnostics."""
+    obj = _load_json_object(raw, strict_body=False)
+    extra_keys = sorted(set(obj) - {"q0", "conditions"})
+    q0 = _string(obj.get("q0"))
+    diagnostics = _new_diagnostics(extra_keys)
+    conditions = _parse_conditions_list(obj.get("conditions"), instruction, diagnostics)
     return q0, conditions, diagnostics
+
+
+def parse_conditions_only(raw: str, instruction: str) -> tuple[list[dict], dict]:
+    """Parse a lightweight retry returning {"conditions":[...]} or a bare JSON list."""
+    if not isinstance(raw, str):
+        raise ValueError("Expected JSON text")
+    body = _strip_fence(raw)
+    if body.lstrip().startswith("["):
+        parsed = json.loads(body, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+        if not isinstance(parsed, list):
+            raise ValueError("Expected a JSON list of conditions")
+        raw_conditions = parsed
+        extra_keys: list[str] = []
+    else:
+        obj = _load_json_object(raw, strict_body=False)
+        extra_keys = sorted(set(obj) - {"conditions"})
+        raw_conditions = obj.get("conditions")
+    diagnostics = _new_diagnostics(extra_keys)
+    conditions = _parse_conditions_list(raw_conditions, instruction, diagnostics)
+    return conditions, diagnostics
 
 
 def parse_initial(raw: str, instruction: str) -> tuple[str, list[dict]]:

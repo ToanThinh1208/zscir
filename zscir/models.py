@@ -13,6 +13,7 @@ import numpy as np
 _TASKS = {
     "initial": (1, {"instruction"}),
     "initial_q0": (1, {"instruction"}),
+    "initial_conditions": (1, {"instruction", "q0"}),
     "rewrite": (4, {"instruction", "q0", "conditions"}),
     "nofb": (1, {"instruction", "q0", "conditions"}),
     "verify": (2, {"instruction", "conditions"}),

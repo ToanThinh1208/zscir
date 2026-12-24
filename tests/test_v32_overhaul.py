@@ -94,6 +94,61 @@ class SchemaV32Tests(unittest.TestCase):
             (None, None),
         )
 
+    def test_pair_handles_head_noun_and_abstract_subjects(self):
+        # Multi-word head noun fallback
+        self.assertEqual(
+            schema._pair(
+                {"positive": "stone-colored hydrant", "negative": "yellow hydrant"},
+                "fire hydrant",
+            ),
+            ("stone-colored hydrant", "yellow hydrant"),
+        )
+        # Must NOT match non-head adjective
+        self.assertEqual(
+            schema._pair({"positive": "blue car", "negative": "blue truck"}, "blue car"),
+            (None, None),
+        )
+        # Abstract scene/property subjects with concrete shared noun frame
+        for subj, pos, neg in (
+            ("color", "photo in color", "photo in grayscale"),
+            ("image brightness", "darker image", "brighter image"),
+            ("viewpoint", "side view", "front view"),
+            ("location", "riders in shallow water", "riders in deep water"),
+        ):
+            self.assertEqual(schema._pair({"positive": pos, "negative": neg}, subj), (pos, neg), subj)
+        # Abstract subject without concrete shared noun must be rejected
+        self.assertEqual(
+            schema._pair({"positive": "in the shallows", "negative": "in deep water"}, "location"),
+            (None, None),
+        )
+
+    def test_parse_conditions_only_variants(self):
+        item = {
+            "id": "c1",
+            "object": "bus",
+            "attribute": "stopped",
+            "role": "add",
+            "evidence": "is stopped",
+            "positive": "stopped bus",
+            "negative": "moving bus",
+        }
+        instr = "has the same color, is in a congested street and is stopped"
+        # Wrapped in prose + markdown fence
+        raw_obj = 'Result:\n```json\n' + json.dumps({"conditions": [item], "note": "x"}) + "\n```"
+        conds, diag = schema.parse_conditions_only(raw_obj, instr)
+        self.assertEqual(len(conds), 1)
+        self.assertEqual(conds[0]["positive"], "stopped bus")
+        self.assertEqual(diag["extra_top_keys"], ["note"])
+        self.assertEqual(diag["valid_pairs"], 1)
+        # Bare JSON list
+        conds_list, diag_list = schema.parse_conditions_only(json.dumps([item]), instr)
+        self.assertEqual(len(conds_list), 1)
+        self.assertEqual(diag_list["extra_top_keys"], [])
+        # Missing conditions key
+        conds_miss, diag_miss = schema.parse_conditions_only('{"other": 1}', instr)
+        self.assertEqual(conds_miss, [])
+        self.assertTrue(diag_miss["missing_conditions_list"])
+
     def test_circo_subjectless_evidence_grounding(self):
         cases = [
             (
@@ -247,6 +302,58 @@ class EngineV32Tests(unittest.TestCase):
         self.assertEqual(session.evidence["q0"], "A blue jacket outdoors")
         self.assertEqual(session.evidence["error"], "empty")
         self.assertEqual(session.evidence["error_details"]["initial"]["reason"], "no_conditions")
+
+    def test_retries_initial_conditions_when_initial_omits_conditions(self):
+        q = self.ctx.data.queries[0]
+        session = self.ctx.session(q)
+        calls = []
+
+        def fake_gen(task, images, **fields):
+            calls.append(task)
+            if task == "initial":
+                return '{"q0":"A yellow school bus in a congested street, stopped."}'
+            self.assertEqual(task, "initial_conditions")
+            self.assertEqual(fields["q0"], "A yellow school bus in a congested street, stopped.")
+            return json.dumps(
+                {
+                    "conditions": [
+                        {
+                            "id": "c1",
+                            "object": "hat",
+                            "attribute": "white",
+                            "role": "keep",
+                            "evidence": "white hat",
+                            "positive": "white hat",
+                            "negative": "black hat",
+                        }
+                    ]
+                }
+            )
+
+        with patch.object(self.ctx.model, "generate", side_effect=fake_gen):
+            session.initial()
+        self.assertEqual(calls, ["initial", "initial_conditions"])
+        self.assertEqual(session.evidence["error"], "")
+        self.assertTrue(session.evidence["initial_retried"])
+        self.assertGreaterEqual(len(session.evidence["conditions"]), 1)
+        self.assertTrue(session.evidence["parse_diagnostics"]["retried_conditions"])
+        self.assertTrue(session.evidence["parse_diagnostics"]["initial_missing_conditions_list"])
+
+    def test_initial_conditions_retry_failure_still_preserves_q0(self):
+        q = self.ctx.data.queries[0]
+        session = self.ctx.session(q)
+
+        def fake_gen(task, images, **fields):
+            if task == "initial":
+                return '{"q0":"A blue jacket outdoors"}'
+            return "not json"
+
+        with patch.object(self.ctx.model, "generate", side_effect=fake_gen):
+            session.initial()
+        self.assertEqual(session.evidence["q0"], "A blue jacket outdoors")
+        self.assertEqual(session.evidence["error"], "empty")
+        self.assertEqual(session.evidence["error_details"]["initial"]["reason"], "no_conditions")
+        self.assertEqual(session.evidence["error_details"]["initial"]["retry"], "failed:ValueError")
 
     def test_retries_initial_q0_on_truncated_json(self):
         q = self.ctx.data.queries[0]

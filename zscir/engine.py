@@ -91,11 +91,38 @@ class QuerySession:
             raw = self.model.generate("initial", [self.ref], instruction=instruction)
             q0, conditions, parse_diag = schema.parse_initial_detailed(raw, instruction)
             if not conditions:
-                error = "empty"
-                self.error_details["initial"] = {
-                    "reason": "no_conditions",
-                    "raw_snippet": raw[:300] if isinstance(raw, str) else "",
-                }
+                retry_raw = None
+                initial_retried = True
+                try:
+                    retry_raw = self.model.generate(
+                        "initial_conditions", [self.ref], instruction=instruction, q0=q0
+                    )
+                    retry_conditions, retry_diag = schema.parse_conditions_only(retry_raw, instruction)
+                    if retry_conditions:
+                        conditions = retry_conditions
+                        parse_diag = dict(
+                            retry_diag,
+                            initial_missing_conditions_list=bool(
+                                (parse_diag or {}).get("missing_conditions_list")
+                            ),
+                            retried_conditions=True,
+                        )
+                    else:
+                        error = "empty"
+                        self.error_details["initial"] = {
+                            "reason": "no_conditions",
+                            "raw_snippet": raw[:300] if isinstance(raw, str) else "",
+                            "retry": "no_conditions",
+                            "retry_snippet": retry_raw[:300] if isinstance(retry_raw, str) else "",
+                        }
+                except (ValueError, RuntimeError) as retry_exc:
+                    error = "empty"
+                    self.error_details["initial"] = {
+                        "reason": "no_conditions",
+                        "raw_snippet": raw[:300] if isinstance(raw, str) else "",
+                        "retry": f"failed:{type(retry_exc).__name__}",
+                        "retry_snippet": retry_raw[:300] if isinstance(retry_raw, str) else "",
+                    }
         except (ValueError, RuntimeError) as exc:
             reason = self._classify_parse_error(raw, exc)
             self.errors["initial"] = type(exc).__name__
