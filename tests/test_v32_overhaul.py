@@ -94,6 +94,139 @@ class SchemaV32Tests(unittest.TestCase):
             (None, None),
         )
 
+    def test_circo_subjectless_evidence_grounding(self):
+        cases = [
+            (
+                "are in the same number and in the shallows",
+                [
+                    ("c1", "birds", "same number", "keep", "birds are in the same number"),
+                    ("c2", "birds", "shallow water", "add", "in the shallow water"),
+                ],
+            ),
+            (
+                "is on a windowsill, is transparent and there are trees in the background",
+                [
+                    ("c1", "vase", "on windowsill", "add", "vase is on a windowsill"),
+                ],
+            ),
+            (
+                "has two of them and they are vertical",
+                [
+                    ("c1", "bottles", "count two", "add", "two bottles"),
+                ],
+            ),
+            (
+                "is wearing a hat and the picture is shot in color",
+                [
+                    ("c1", "man", "hat", "add", "the man is wearing a hat"),
+                    ("c2", "photo", "color", "add", "color photo"),
+                ],
+            ),
+            (
+                "has a different color and the photo shows no people and is taken outdoors",
+                [
+                    ("c1", "people", "absent", "remove", "without people"),
+                ],
+            ),
+        ]
+        total_fuzzy = 0
+        for instruction, items in cases:
+            raw = json.dumps(
+                {
+                    "q0": "A target image matching the edit.",
+                    "conditions": [
+                        {
+                            "id": cid,
+                            "object": obj,
+                            "attribute": attr,
+                            "role": role,
+                            "evidence": ev,
+                            "positive": None,
+                            "negative": None,
+                        }
+                        for cid, obj, attr, role, ev in items
+                    ],
+                }
+            )
+            _, conds, diag = schema.parse_initial_detailed(raw, instruction)
+            self.assertEqual(len(conds), len(items), instruction)
+            self.assertEqual(diag["dropped_evidence"], 0, instruction)
+            total_fuzzy += diag["grounded_fuzzy"]
+        self.assertGreater(total_fuzzy, 0)
+
+    def test_hallucinated_evidence_still_rejected(self):
+        raw = json.dumps(
+            {
+                "q0": "A green car on the road.",
+                "conditions": [
+                    {
+                        "id": "c1",
+                        "object": "car",
+                        "attribute": "green",
+                        "role": "add",
+                        "evidence": "guessed",
+                        "positive": None,
+                        "negative": None,
+                    },
+                    {
+                        "id": "c2",
+                        "object": "car",
+                        "attribute": "shiny",
+                        "role": "add",
+                        "evidence": "car is shiny",
+                        "positive": None,
+                        "negative": None,
+                    },
+                ],
+            }
+        )
+        _, conds, diag = schema.parse_initial_detailed(raw, "make the car green")
+        self.assertEqual(conds, [])
+        self.assertEqual(diag["dropped_evidence"], 2)
+
+    def test_role_synonyms_normalized(self):
+        raw = json.dumps(
+            {
+                "q0": "A blue car without roof rack and same wheels.",
+                "conditions": [
+                    {
+                        "id": "c1",
+                        "object": "car",
+                        "attribute": "blue",
+                        "role": "change",
+                        "evidence": "blue car",
+                    },
+                    {
+                        "id": "c2",
+                        "object": "wheels",
+                        "attribute": "same",
+                        "role": "preserve",
+                        "evidence": "same wheels",
+                    },
+                    {
+                        "id": "c3",
+                        "object": "roof rack",
+                        "attribute": "absent",
+                        "role": "delete",
+                        "evidence": "no roof rack",
+                    },
+                    {
+                        "id": "c4",
+                        "object": "car",
+                        "attribute": "blue",
+                        "role": "invalid_role",
+                        "evidence": "blue car",
+                    },
+                ],
+            }
+        )
+        _, conds, diag = schema.parse_initial_detailed(
+            raw, "change to a blue car, preserve same wheels, no roof rack"
+        )
+        self.assertEqual([c["role"] for c in conds], ["add", "keep", "remove"])
+        self.assertEqual(diag["mapped_role"], 3)
+        self.assertEqual(diag["dropped_role"], 1)
+
 
 class EngineV32Tests(unittest.TestCase):
     def setUp(self):

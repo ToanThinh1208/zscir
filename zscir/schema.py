@@ -18,6 +18,36 @@ _IRREGULAR_PLURALS = {
 }
 _IRREGULAR_SINGULARS = {v: k for k, v in _IRREGULAR_PLURALS.items()}
 _MULTI_CLAUSE_RE = re.compile(r"[,;.!?]|\b(?:and|or|also|alongside)\b")
+_ROLE_MAP = {
+    "keep": "keep",
+    "preserve": "keep",
+    "retain": "keep",
+    "maintain": "keep",
+    "same": "keep",
+    "unchanged": "keep",
+    "add": "add",
+    "change": "add",
+    "modify": "add",
+    "replace": "add",
+    "update": "add",
+    "set": "add",
+    "new": "add",
+    "remove": "remove",
+    "delete": "remove",
+    "exclude": "remove",
+    "absent": "remove",
+    "omit": "remove",
+    "without": "remove",
+}
+_EVIDENCE_STOPWORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "to", "of", "in", "on", "at", "by", "for", "with", "from", "into",
+    "onto", "and", "or", "but", "that", "this", "these", "those", "it",
+    "its", "they", "them", "their", "there", "here", "has", "have",
+    "had", "as", "make", "made", "change", "changed", "show", "shows",
+    "showing", "shown", "image", "picture", "photo", "scene", "object",
+})
+_NEGATION_TOKENS = frozenset({"no", "not", "without", "none", "absent", "remove", "removed", "missing"})
 
 
 def _unique(pairs):
@@ -210,6 +240,59 @@ def _pair(c, subject):
     return pos, neg
 
 
+def _stem_token(word: str) -> str:
+    if word in _NEGATION_TOKENS:
+        return "__neg__"
+    if word in _IRREGULAR_SINGULARS:
+        return _IRREGULAR_SINGULARS[word]
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith("ing"):
+        return word[:-3]
+    if len(word) > 3 and word.endswith("ed"):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("es"):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _tokens_match(a: str, b: str) -> bool:
+    sa, sb = _stem_token(a), _stem_token(b)
+    if a == b or sa == sb:
+        return True
+    if sa == "__neg__" or sb == "__neg__":
+        return False
+    for x, y in ((a, b), (sa, sb)):
+        if min(len(x), len(y)) >= 4 and abs(len(x) - len(y)) <= 4 and (x.startswith(y) or y.startswith(x)):
+            return True
+    return False
+
+
+def _evidence_grounded(evidence: str, instruction: str, obj: str = "") -> tuple[bool, bool]:
+    ev_fold, instr_fold = _fold(evidence), _fold(instruction)
+    ev_loose, instr_loose = _fold_loose(evidence), _fold_loose(instruction)
+    if ev_fold in instr_fold or (ev_loose and ev_loose in instr_loose):
+        return True, False
+    ev_content = [t for t in ev_loose.split() if t and t not in _EVIDENCE_STOPWORDS]
+    instr_content = [t for t in instr_loose.split() if t and t not in _EVIDENCE_STOPWORDS]
+    if not ev_content or not instr_content:
+        return False, False
+    obj_tokens = [t for t in _fold_loose(obj).split() if t]
+    in_obj = lambda tok: any(_tokens_match(tok, ot) for ot in obj_tokens)
+    in_instr = lambda tok: any(_tokens_match(tok, it) for it in instr_content)
+    ev_core = [t for t in ev_content if not in_obj(t) or in_instr(t)]
+    if not ev_core:
+        return False, False
+    matched = [t for t in ev_core if in_instr(t)]
+    if not matched or len(matched) / len(ev_core) < 0.5:
+        return False, False
+    if len(matched) < len(ev_core) and all(in_obj(t) for t in matched):
+        return False, False
+    return True, True
+
+
 def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict], dict]:
     """Parse initial output, decoupling q0 validity from conditions and recording diagnostics."""
     obj = _load_json_object(raw, strict_body=False)
@@ -221,6 +304,8 @@ def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict],
         "dropped_fields": 0,
         "dropped_role": 0,
         "dropped_evidence": 0,
+        "grounded_fuzzy": 0,
+        "mapped_role": 0,
         "valid_pairs": 0,
         "dropped_pairs": 0,
         "deduped_ids": 0,
@@ -233,8 +318,6 @@ def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict],
         return q0, [], diagnostics
 
     diagnostics["total_raw"] = len(raw_conditions)
-    instr_fold = _fold(instruction)
-    instr_loose = _fold_loose(instruction)
     conditions, seen = [], set()
     next_id = 1
     for item in raw_conditions:
@@ -246,14 +329,19 @@ def parse_initial_detailed(raw: str, instruction: str) -> tuple[str, list[dict],
         except ValueError:
             diagnostics["dropped_fields"] += 1
             continue
-        if c["role"] not in {"keep", "add", "remove"}:
+        mapped = _ROLE_MAP.get(_fold(c["role"]))
+        if mapped is None:
             diagnostics["dropped_role"] += 1
             continue
-        ev_fold = _fold(c["evidence"])
-        ev_loose = _fold_loose(c["evidence"])
-        if ev_fold not in instr_fold and (not ev_loose or ev_loose not in instr_loose):
+        if mapped != c["role"]:
+            diagnostics["mapped_role"] += 1
+        c["role"] = mapped
+        grounded, is_fuzzy = _evidence_grounded(c["evidence"], instruction, c["object"])
+        if not grounded:
             diagnostics["dropped_evidence"] += 1
             continue
+        if is_fuzzy:
+            diagnostics["grounded_fuzzy"] += 1
 
         raw_id = item.get("id")
         try:
