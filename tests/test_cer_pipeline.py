@@ -282,7 +282,7 @@ class CerScoringAndGridTests(unittest.TestCase):
             rep_partial = scoring.evaluate_cache("circo", queries, labels, root, cfg, bootstrap=80)
             self.assertEqual(rep_partial["oracle"][-1]["Oracle_mAP@5"], 100.0)
             names_p = [m["method"] for m in rep_partial["methods"]]
-            self.assertIn("CER-R (Lever 1)", names_p)
+            self.assertIn("Stage 2 (Hybrid Retrieval)", names_p)
             self.assertIn("E@K=4 (Stage 3)", names_p)
             self.assertEqual(rep_partial["methods"][-1]["mAP@5"], 100.0)
 
@@ -319,7 +319,7 @@ class CerScoringAndGridTests(unittest.TestCase):
                 )
             rep_full = scoring.evaluate_cache("circo", queries, labels, root, cfg, bootstrap=80)
             text = scoring.format_report(rep_full)
-            self.assertIn("+Lever 2 (Real-I2I/Reflect)", text)
+            self.assertIn("+Lever 2 (Full VARE)", text)
             self.assertIn("+Lever 3A (CF Worst-Case)", text)
             self.assertIn("+Lever 3B (Dual-Order Critic)", text)
 
@@ -351,6 +351,289 @@ class CerScoringAndGridTests(unittest.TestCase):
             loaded = cer_run._load_jsonl_map(out)
             self.assertEqual(loaded["q1"]["q_core"], "cached_q1")
             self.assertEqual(loaded["q2"]["q_core"], "generated_1")
+
+
+class VareV61Tests(unittest.TestCase):
+    def test_minimal_load_single_sentence_and_unclosed_quote_recovery(self):
+        raw_min = '{"q_core": "A white cat sitting on a wooden bench near trees."}'
+        parsed = schema.parse_cer_initial(raw_min, "replace dog with white cat")
+        self.assertFalse(parsed["fallback"])
+        self.assertEqual(parsed["q_core"], "A white cat sitting on a wooden bench near trees.")
+        self.assertEqual(parsed["positives"], [parsed["q_core"]])
+        self.assertEqual(parsed["roles"], {"edit": [], "keep": [], "remove": []})
+        self.assertEqual(parsed["counterfactuals"], [])
+
+        raw_unclosed = '{"q_core": "A red sports car parked outside a cafe'
+        parsed_u = schema.parse_cer_initial(raw_unclosed, "make car red")
+        self.assertTrue(parsed_u["fallback"])
+        self.assertEqual(parsed_u["q_core"], "A red sports car parked outside a cafe")
+
+    def test_hybrid_3branch_retrieval_with_instruction_and_fallback(self):
+        ids = ["ref", "cat_match", "dog_ref", "unrelated"]
+        vecs = _unit_mat(
+            [
+                [0.2, 0.9, 0.3, 0.0],  # ref: dog
+                [0.95, 0.1, 0.25, 0.0],  # cat_match
+                [0.05, 0.98, 0.1, 0.0],  # dog_ref
+                [0.0, 0.0, 0.0, 1.0],  # unrelated
+            ]
+        )
+        lookup = {k: i for i, k in enumerate(ids)}
+        cfg = config.make_config({"k1": 2, "pool_save_k": 10})
+        self.assertEqual(cfg["hubness_gamma"], 0.0)
+        self.assertEqual(cfg["alphas"], (0.55, 0.75, 0.90))
+
+        hyp = {
+            "q_core": "a white cat on the sofa",
+            "positives": ["a white cat on the sofa"],
+            "roles": {"edit": [], "keep": [], "remove": []},
+            "counterfactuals": [],
+            "fallback": False,
+        }
+        res = retrieval.retrieve_role_multivector(
+            ids, vecs, lookup, "ref", hyp, _fake_encode, cfg, hubness=None, instruction="change to a cat"
+        )
+        self.assertIn("s_r1", res)
+        self.assertEqual(res["pool_ids"][0], "cat_match")
+        self.assertEqual(res["s_role"], {})
+
+        # Fallback uses instruction vector for SLERP branch cleanly
+        hyp_fb = {"q_core": "sofa", "positives": ["sofa"], "fallback": True}
+        res_fb = retrieval.retrieve_role_multivector(
+            ids, vecs, lookup, "ref", hyp_fb, _fake_encode, cfg, hubness=None, instruction="cat"
+        )
+        self.assertEqual(res_fb["pool_ids"][0], "cat_match")
+
+    def test_expand_real_i2i_per_anchor_max_vs_centroid_and_steering(self):
+        # Two orthogonal anchors a1=[1,0,0,0] and a2=[0,1,0,0]; n_a2 sits right next to a2.
+        # Centroid blurs into [0.707,0.707,0,0], favoring mid=[0.707,0.707,0,0] over n_a2.
+        # per_anchor_max must rank n_a2 ahead of mid!
+        ids = ["ref", "a1", "a2", "n_a2", "mid"]
+        vecs = _unit_mat(
+            [
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.99, 0.05, 0.0],
+                [0.707, 0.707, 0.0, 0.0],
+            ]
+        )
+        lookup = {k: i for i, k in enumerate(ids)}
+        seen = {"a1", "a2"}
+        ids_cent, _ = retrieval.expand_real_i2i(
+            ids, vecs, lookup, "ref", ["a1", "a2"], [3.0, 1.0], seen, top_k=2, aggregate="centroid"
+        )
+        ids_max, _ = retrieval.expand_real_i2i(
+            ids, vecs, lookup, "ref", ["a1", "a2"], [3.0, 1.0], seen, top_k=2, aggregate="per_anchor_max"
+        )
+        self.assertEqual(ids_cent[0], "mid")
+        self.assertEqual(ids_max[0], "n_a2")
+
+        # Semantic steering nudges anchor toward q_core_vec
+        q_core_vec = _unit_mat([[0.0, 0.0, 0.0, 1.0]])[0]
+        ids_steer, _ = retrieval.expand_real_i2i(
+            ids,
+            vecs,
+            lookup,
+            "ref",
+            ["a1", "a2"],
+            [1.0, 1.0],
+            seen,
+            top_k=2,
+            q_core_vec=q_core_vec,
+            beta_anchor=0.25,
+            aggregate="per_anchor_max",
+        )
+        self.assertEqual(len(ids_steer), 2)
+        self.assertNotIn("ref", ids_steer)
+
+    def test_expand_contrastive_rocchio_avoids_hard_negs_and_r1_rescues(self):
+        ids = ["ref", "neg1", "bad_cluster", "good_r1", "neutral"]
+        vecs = _unit_mat(
+            [
+                [0.2, 0.0, 0.98, 0.0],   # ref
+                [0.98, 0.0, 0.1, 0.0],   # neg1 (wrong direction)
+                [0.96, 0.1, 0.1, 0.0],   # bad_cluster (near neg1)
+                [0.0, 0.95, 0.3, 0.0],   # good_r1 (aligned with instr)
+                [0.0, 0.0, 0.0, 1.0],    # neutral
+            ]
+        )
+        lookup = {k: i for i, k in enumerate(ids)}
+        q_core_wrong = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        instr_right = np.asarray([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+        out_ids, _ = retrieval.expand_contrastive_rocchio(
+            ids,
+            vecs,
+            lookup,
+            "ref",
+            q_core_wrong,
+            instr_right,
+            [],
+            [],
+            ["neg1"],
+            {"neg1"},
+            top_k=2,
+            pos_weight=0.0,
+            neg_weight=0.5,
+            use_r1_branch=True,
+        )
+        self.assertEqual(out_ids[0], "good_r1")
+        self.assertNotIn("neg1", out_ids)
+        self.assertNotIn("ref", out_ids)
+
+    def test_rank_tier1_zr_discontinuity_fix_and_z_clip(self):
+        # c180 is inside s_r_map (rank #180 in Stage 2) but OUTSIDE cutoff_k=2;
+        # c201 is outside s_r_map altogether. Both must receive identical z_r = 0.0!
+        pool_ids = ["b1", "b2", "c180"]
+        s_r_map = {"b1": 0.9, "b2": 0.8, "c180": 0.01}
+        l_glob = {"b1": 1.0, "b2": 1.0, "c180": 2.0, "c201": 2.0}
+        _, s1 = scoring.rank_tier1(pool_ids, s_r_map, l_glob, cutoff_k=2, w_r=0.25, z_clip=5.0, extra_ids=["c180", "c201"])
+        self.assertAlmostEqual(s1["c180"], s1["c201"], places=10)
+
+        # z_clip=5.0 preserves separation for a strong outlier above 3.0 std
+        many = {f"d{i}": 0.0 for i in range(40)}
+        many["gt_super"] = 10.0
+        many["gt_good"] = 7.0
+        _, s1_wide = scoring.rank_tier1(list(many.keys()), {}, many, cutoff_k=42, w_r=0.0, z_clip=5.0)
+        self.assertGreater(s1_wide["gt_super"], s1_wide["gt_good"])
+
+    def test_stage3_incremental_qid_cid_resume(self):
+        class _CountingVLM:
+            def __init__(self):
+                self.calls = []
+
+            def score_yesno_batch(self, items, **kwargs):
+                self.calls.append(len(items))
+                return [float(i) for i in range(len(items))]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            imgs = {}
+            for name in ("r1", "c1", "c2", "c3", "c4"):
+                p = root / f"{name}.png"
+                Image.new("RGB", (16, 16), (10, 20, 30)).save(p)
+                imgs[name] = ImageSpec(p)
+            queries = [{"id": "q1", "reference": "r1", "instruction": "edit", "group": "circo"}]
+            ds = Dataset("circo", "val", queries, {}, imgs, {"circo": list(imgs)})
+            stage1 = {"q1": {"q_core": "target"}}
+            pools = {"q1": ["c1", "c2", "c3", "c4"]}
+            canonical = root / "stage3_global_logits.jsonl"
+            shard_dir = root / ".shards"
+            shard_dir.mkdir()
+            shard1 = shard_dir / "stage3_global_logits_rank0.jsonl"
+
+            vlm1 = _CountingVLM()
+            cer_run._run_stage3_worker(ds, queries, stage1, pools, vlm1, shard1, config.make_config({"k1": 2}))
+            self.assertEqual(vlm1.calls, [2])
+            merged1 = cer_run._merge_stage_shards(canonical, shard_dir, "stage3_global_logits")
+            self.assertEqual(set(merged1["q1"]["logits"].keys()), {"c1", "c2"})
+
+            # Expand k1=2 -> k1=4: must score ONLY the 2 new candidates (c3, c4)
+            vlm2 = _CountingVLM()
+            shard2 = shard_dir / "stage3_global_logits_rank0.jsonl"
+            cer_run._run_stage3_worker(
+                ds, queries, stage1, pools, vlm2, shard2, config.make_config({"k1": 4}), canonical_map=merged1
+            )
+            self.assertEqual(vlm2.calls, [2])
+            merged2 = cer_run._merge_stage_shards(canonical, shard_dir, "stage3_global_logits")
+            self.assertEqual(set(merged2["q1"]["logits"].keys()), {"c1", "c2", "c3", "c4"})
+
+    def test_lever2_3regime_2hop_and_component_ablation_report(self):
+        class _ScriptedVLM:
+            def score_yesno_batch(self, items, **kwargs):
+                # Return high logit (2.5) for every newly expanded candidate so 2-hop triggers.
+                return [2.5] * len(items)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gids = ["r1", "a1", "n1", "n2", "n3", "n4", "neg1", "neg2"]
+            vecs = _unit_mat(
+                [
+                    [0.0, 0.0, 1.0, 0.0],   # r1
+                    [1.0, 0.0, 0.0, 0.0],   # a1
+                    [0.98, 0.1, 0.0, 0.0],  # n1
+                    [0.95, 0.2, 0.0, 0.0],  # n2
+                    [0.1, 0.98, 0.0, 0.0],  # n3
+                    [0.15, 0.95, 0.0, 0.0], # n4
+                    [0.0, 0.0, 0.1, 0.99],  # neg1
+                    [0.05, 0.0, 0.1, 0.99], # neg2
+                ]
+            )
+            gallery = {}
+            for gid in gids:
+                p = root / f"{gid}.png"
+                Image.new("RGB", (16, 16), (30, 40, 50)).save(p)
+                gallery[gid] = ImageSpec(p)
+
+            queries = [
+                {"id": "q_high", "reference": "r1", "instruction": "cat", "group": "circo"},
+                {"id": "q_mid", "reference": "r1", "instruction": "cat", "group": "circo"},
+                {"id": "q_low", "reference": "r1", "instruction": "dog", "group": "circo"},
+            ]
+            labels = {
+                "q_high": {"targets": ["n1"], "members": []},
+                "q_mid": {"targets": ["n2"], "members": []},
+                "q_low": {"targets": ["n3"], "members": []},
+            }
+            ds = Dataset("circo", "val", queries, labels, gallery, {"circo": gids})
+            pools = {q["id"]: ["a1", "neg1", "neg2"] for q in queries}
+            sr_maps = {q["id"]: {"a1": 0.9, "neg1": 0.5, "neg2": 0.4} for q in queries}
+            stage1 = {q["id"]: {"q_core": q["instruction"]} for q in queries}
+            stage3 = {
+                "q_high": {"id": "q_high", "logits": {"a1": 2.2, "neg1": -2.0, "neg2": -1.5}},
+                "q_mid": {"id": "q_mid", "logits": {"a1": 0.8, "neg1": -1.8, "neg2": -1.2}},
+                "q_low": {"id": "q_low", "logits": {"a1": -0.5, "neg1": -2.5, "neg2": -2.0}},
+            }
+            cfg = config.make_config(
+                {"k1": 3, "real_i2i_k": 2, "hybrid_i2i_k": 1, "hybrid_rocchio_k": 1, "low_expand_k": 2, "two_hop_k": 1}
+            )
+            out_l2 = root / "lever2_expansion_logits.jsonl"
+            cer_run._run_lever2_worker(
+                ds,
+                queries,
+                gids,
+                vecs,
+                None,
+                stage1,
+                pools,
+                sr_maps,
+                stage3,
+                _ScriptedVLM(),
+                out_l2,
+                cfg,
+                encode_texts=_fake_encode,
+            )
+            l2_map = cer_run._load_jsonl_map(out_l2)
+            self.assertEqual(l2_map["q_high"]["mode"], "real_i2i")
+            self.assertEqual(l2_map["q_mid"]["mode"], "hybrid")
+            self.assertEqual(l2_map["q_low"]["mode"], "rocchio_neg")
+            self.assertGreaterEqual(len(l2_map["q_mid"]["new_ids_2hop"]), 1)
+            self.assertGreaterEqual(len(l2_map["q_low"]["new_ids_2hop"]), 1)
+
+            # Write minimal cache and verify evaluate_cache + format_report
+            np.savez_compressed(
+                root / "stage2_pools.npz",
+                qids=np.asarray([q["id"] for q in queries]),
+                **{f"ids_{q['id']}": np.asarray(pools[q["id"]]) for q in queries},
+                **{f"sr_{q['id']}": np.asarray([0.9, 0.5, 0.4], dtype=np.float32) for q in queries},
+            )
+            with (root / "stage3_global_logits.jsonl").open("w", encoding="utf-8") as f:
+                for rec in stage3.values():
+                    f.write(json.dumps(rec) + "\n")
+
+            rep = scoring.evaluate_cache("circo", queries, labels, root, cfg, bootstrap=80)
+            self.assertIsNotNone(rep["oracle_after_lever2"])
+            self.assertEqual(rep["lever2_stats"]["modes"], {"hybrid": 1, "real_i2i": 1, "rocchio_neg": 1})
+            names = [m["method"] for m in rep["methods"]]
+            self.assertIn("Stage 2 (Hybrid Retrieval)", names)
+            self.assertIn("+Lever 2 (Real-I2I only)", names)
+            self.assertIn("+Lever 2 (Rocchio/Reflect)", names)
+            self.assertIn("+Lever 2 (No 2-Hop)", names)
+            self.assertIn("+Lever 2 (Full VARE)", names)
+            text = scoring.format_report(rep)
+            self.assertIn("Oracle after Lever 2", text)
+            self.assertIn("Lever 2 Mode Breakdown", text)
+            self.assertIn("R@1", text)
 
 
 if __name__ == "__main__":

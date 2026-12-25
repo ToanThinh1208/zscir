@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 
 DEFAULT_CFG: dict = {
-    "version": "cer-v6.0-pilot",
+    "version": "cer-v6.1-vare",
     "seed": 17,
     "bootstrap": 10000,
     # Pinned OpenCLIP ViT-B/32 (matches config/default.json exactly)
@@ -22,21 +22,23 @@ DEFAULT_CFG: dict = {
     "quantization": "nf4",
     "double_quant": True,
     "compute_dtype": "float16",
-    "max_new_tokens": 512,
+    "max_new_tokens": 96,
     "init_min_pixels": 50176,
     "init_max_pixels": 401408,
-    # Lever 1: Role-Aware Multi-Vector Retrieval + Hubness
-    "alphas": (0.80, 0.90, 1.0),
-    "alpha_weights": (0.20, 0.35, 0.45),
+    # Stage 2: Minimal-Load Hybrid 3-Branch Reference-Preserving Retrieval
+    "alphas": (0.55, 0.75, 0.90),
+    "alpha_weights": (0.25, 0.50, 0.25),
+    "r1_slerp_alpha": 0.80,
     "lse_tau": 0.05,
-    "role_edit_weight": 0.30,
-    "role_keep_weight": 0.15,
-    "role_suppress_weight": 0.20,
+    "role_edit_weight": 0.08,
+    "role_keep_weight": 0.05,
+    "role_suppress_weight": 0.08,
     "rrf_k": 60,
-    "rrf_weights": (1.0, 0.7, 0.8),  # (global, slerp, role)
-    "hubness_mode": "i2i_knn",
+    "rrf_weights": (1.0, 0.8, 0.6),  # (slerp_qcore, global_t2i, r1_slerp_instr)
+    "role_rrf_weight": 0.0,
+    "hubness_mode": "none",
     "hubness_k": 20,
-    "hubness_gamma": 0.25,
+    "hubness_gamma": 0.0,
     "hubness_sample_size": 4096,
     "pool_save_k": 200,
     "k1": 50,
@@ -45,15 +47,32 @@ DEFAULT_CFG: dict = {
     "verify_max_pixels": 150528,
     "verify_batch_size": 4,
     "verify_prompt_mode": "ref_cand",  # "ref_cand" or "cand_qcore"
-    "w_r": 0.25,
-    # Lever 2: Verified-Anchor Real-I2I + Counterfactual-Guided Reflection
+    "w_r": 0.10,
+    "z_clip": 5.0,
+    # Lever 2 v2 (Main Model): 3-Regime Adaptive Real-I2I + Contrastive Rocchio
     "tau_anchor": 1.5,
+    "tau_reflect": 0.0,
     "max_anchors": 3,
     "real_i2i_k": 20,
-    "tau_reflect": 0.0,
+    "real_i2i_aggregate": "per_anchor_max",  # "per_anchor_max" or "centroid"
+    "beta_anchor_high": 0.15,
+    "beta_anchor_mid": 0.25,
+    "hybrid_i2i_k": 10,
+    "hybrid_rocchio_k": 10,
+    "low_expand_k": 20,
+    "lever2_low_mode": "rocchio",  # "rocchio" (default, 0 VLM gen) or "reflect" (optional ablation)
+    "rocchio_init_alpha": 0.75,
+    "rocchio_pos_weight": 0.35,
+    "rocchio_neg_weight_mid": 0.25,
+    "rocchio_neg_weight_low": 0.30,
+    "rocchio_neg_top_m": 20,
+    "rocchio_neg_max_k": 10,
+    "rocchio_neg_tau": -1.0,
+    "enable_2hop_rescue": True,
+    "two_hop_k": 10,
     "reflect_feedback_k": 3,
     "reflect_new_k": 15,
-    # Lever 3A: Worst-Case Counterfactual Contrasting (Image-Pair KV-Cache)
+    # Legacy Lever 3A/3B keys (disabled by default; retained for optional ablation)
     "k2": 12,
     "cf_max_pixels": 301056,
     "cf_margin": 0.5,
@@ -62,7 +81,6 @@ DEFAULT_CFG: dict = {
     "lambda_cf": 0.45,
     "use_kv_cache": True,
     "kv_verify_tol": 0.05,
-    # Lever 3B: Dual-Order Joint Listwise Visual Critic
     "critic_top_k": 6,
     "critic_cell_size": 336,
     "critic_dual_order": True,
@@ -77,19 +95,11 @@ PROMPTS: dict[str, str] = {
         "Respond in English only."
     ),
     "cer_initial": (
-        "Analyze the reference image and the requested edit. "
-        "Return ONE JSON object only (no markdown, no extra prose) with these keys:\n"
-        "- \"q_core\": one concise standalone visual description of the target image (under 30 words).\n"
-        "- \"positives\": list of up to 5 diverse short captions describing the exact same target image "
-        "(varying phrasing, focus, or viewpoint, under 25 words each).\n"
-        "- \"roles\": {\"edit\": [short new/changed attribute or object phrases], "
-        "\"keep\": [short preserved phrases ONLY if implied by the edit/context], "
-        "\"remove\": [short removed/old phrases that should NOT appear]}.\n"
-        "- \"counterfactuals\": {\"cf_ref\": short caption describing the unedited reference state, "
-        "\"cf_edit\": minimal wrong caption altering the key requested change, "
-        "\"cf_preserve\": minimal wrong caption that applies the edit but breaks an important preserved detail, or null if none implied}.\n"
-        "Do NOT invent unstated preservation constraints; leave \"keep\" empty or \"cf_preserve\" null when not implied.\n"
-        "Return JSON only."
+        "Describe the desired target image AFTER applying the requested visual edit "
+        "to the reference image as ONE concise standalone visual description (under 35 words). "
+        "Preserve the reference image's core subject, viewpoint, and unedited context. "
+        "Do not write an edit command. "
+        "Return ONE JSON object only: {\"q_core\": \"...\"}."
     ),
     "verify_global_ref_cand": (
         "Image 1 is the reference. Image 2 is a candidate target.\n"
@@ -109,7 +119,7 @@ PROMPTS: dict[str, str] = {
         "Image 1 is the reference. Images 2 to 4 are near-miss retrieved candidates that did NOT fully satisfy the edit.\n"
         "Requested edit: {instruction}\n"
         "Previous target description: {q_core}\n"
-        "Likely failure modes to avoid: {cf_hint}\n"
+        "Compare Images 2 to 4 directly against Image 1 and the requested edit. "
         "Identify what visual detail is missing or wrong in the near-misses and write a sharper standalone target description.\n"
         "Return ONE JSON object only: {{\"q_reflect\": \"...\", \"edit_phrases\": [\"...\", \"...\"]}}."
     ),

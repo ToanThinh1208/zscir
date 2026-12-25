@@ -97,15 +97,18 @@ def rank_tier1(
     l_glob_map: Mapping[str, float],
     *,
     cutoff_k: int | None = None,
-    w_r: float = 0.25,
+    w_r: float = 0.10,
+    z_clip: float = 5.0,
     extra_ids: list[str] | None = None,
 ) -> tuple[list[str], dict[str, float]]:
     """Combine Stage 3 Global Log-Odds with Retrieval RRF prior in a strict top tier.
 
-    Candidates from `extra_ids` (Lever 2 Real-I2I / Reflection) enter the scored tier
-    with a neutral prior (z_R = 0.0) so they compete fairly via their VLM `L_glob`.
+    Only candidates inside Stage 2 Top-`cutoff_k` receive a Stage 2 retrieval z-score;
+    all `extra_ids` (Lever 2 Real-I2I / Rocchio / Reflection) outside Top-`cutoff_k`
+    receive a neutral prior (z_R = 0.0) so rank #180 and rank #201 are treated identically.
     """
     base_candidates = pool_ids[:cutoff_k] if cutoff_k is not None else list(pool_ids)
+    base_set = set(base_candidates)
     scored_ids: list[str] = []
     seen: set[str] = set()
     for cid in base_candidates:
@@ -121,8 +124,8 @@ def rank_tier1(
     if not scored_ids:
         return list(pool_ids), {}
 
-    z_glob = zscore_clipped({cid: float(l_glob_map[cid]) for cid in scored_ids})
-    in_base_sr = {cid: float(s_r_map[cid]) for cid in scored_ids if cid in s_r_map}
+    z_glob = zscore_clipped({cid: float(l_glob_map[cid]) for cid in scored_ids}, clip=float(z_clip))
+    in_base_sr = {cid: float(s_r_map[cid]) for cid in scored_ids if cid in base_set and cid in s_r_map}
     z_r = zscore_clipped(in_base_sr) if in_base_sr else {}
 
     s1_map: dict[str, float] = {}
@@ -374,19 +377,22 @@ def evaluate_cache(
 
     oracle_rows = compute_oracle_table(dataset_name, {q: pools[q] for q in qids}, labels)
     seed = int(cfg.get("seed", 17))
-    w_r = float(cfg.get("w_r", 0.25))
+    w_r = float(cfg.get("w_r", 0.10))
+    z_clip = float(cfg.get("z_clip", 5.0))
     k1 = int(cfg.get("k1", 50))
     k2 = int(cfg.get("k2", 12))
     k3 = int(cfg.get("critic_top_k", 6))
 
     results: list[dict] = []
+    lever2_stats: dict | None = None
+    oracle_after_lever2: dict | None = None
 
-    # Baseline CER-R (Lever 1 only)
+    # Baseline CER-R / Stage 2
     cer_r_rank = {q: pools[q] for q in qids}
     s_r, base_vals = _eval_rankings(dataset_name, cer_r_rank, q_by_id, labels, seed=seed, bootstrap=bootstrap)
-    results.append({"method": "CER-R (Lever 1)", **s_r})
+    results.append({"method": "Stage 2 (Hybrid Retrieval)", **s_r})
 
-    # Stage 3 sweep: E1..E4 at K in (5, 10, 20, 32, k1)
+    # Stage 3 sweep: E@K at K in (5, 10, 20, 32, k1)
     stage3_qids = [q for q in qids if q in stage3_map]
     if stage3_qids:
         sub_base = [
@@ -399,7 +405,9 @@ def evaluate_cache(
         for k in cutoffs:
             r_k: dict[str, list[str]] = {}
             for q in stage3_qids:
-                rk, s1 = rank_tier1(pools[q], sr_maps[q], stage3_map[q]["logits"], cutoff_k=k, w_r=w_r)
+                rk, s1 = rank_tier1(
+                    pools[q], sr_maps[q], stage3_map[q]["logits"], cutoff_k=k, w_r=w_r, z_clip=z_clip
+                )
                 r_k[q] = rk
                 if k == max(cutoffs):
                     t1_final_rank[q] = rk
@@ -415,22 +423,95 @@ def evaluate_cache(
             )
             results.append({"method": f"E@K={k} (Stage 3)", **sk})
 
-        # Lever 2: Verified-Anchor Real-I2I + Counterfactual Reflection
+        # Lever 2: Per-Anchor Real-I2I + Contrastive Rocchio/Reflection + optional 2-Hop
         l2_rank: dict[str, list[str]] = dict(t1_final_rank)
         l2_s1: dict[str, dict[str, float]] = dict(t1_final_s1)
         if lever2_map:
+            def _extract_branch_ids(rec: dict | None) -> tuple[list[str], list[str], list[str], list[str]]:
+                if not rec:
+                    return [], [], [], []
+                ext_logits = rec.get("logits") or {}
+                if any(k in rec for k in ("new_ids_i2i", "new_ids_rocchio", "new_ids_reflect", "new_ids_2hop")):
+                    i2i_ids = [c for c in (rec.get("new_ids_i2i") or []) if c in ext_logits]
+                    alt_ids = [
+                        c
+                        for c in (*(rec.get("new_ids_rocchio") or []), *(rec.get("new_ids_reflect") or []))
+                        if c in ext_logits
+                    ]
+                    hop_ids = [c for c in (rec.get("new_ids_2hop") or []) if c in ext_logits]
+                    all_ids = [c for c in ext_logits.keys()]
+                    return i2i_ids, alt_ids, hop_ids, all_ids
+                # Backward-compatible v6.0 cache fallback (only `mode` + `logits` saved)
+                mode = str(rec.get("mode") or "")
+                all_ids = list(ext_logits.keys())
+                if mode == "real_i2i":
+                    return all_ids, [], [], all_ids
+                if mode in ("reflect", "rocchio_neg"):
+                    return [], all_ids, [], all_ids
+                return [], [], [], all_ids
+
+            mode_counts: dict[str, int] = {}
+            two_hop_count = 0
+            new_counts: list[int] = []
+            any_i2i = False
+            any_alt = False
+            any_2hop = False
+            expanded_pools: dict[str, list[str]] = {}
+            i2i_ranks: dict[str, list[str]] = {}
+            alt_ranks: dict[str, list[str]] = {}
+            no2h_ranks: dict[str, list[str]] = {}
+
             for q in stage3_qids:
-                combined_logits = dict(stage3_map[q]["logits"])
-                extra_ids: list[str] = []
-                if q in lever2_map:
-                    extra_logits = lever2_map[q].get("logits") or {}
-                    combined_logits.update(extra_logits)
-                    extra_ids = list(extra_logits.keys())
-                rk, s1 = rank_tier1(
-                    pools[q], sr_maps[q], combined_logits, cutoff_k=k1, w_r=w_r, extra_ids=extra_ids
+                rec = lever2_map.get(q)
+                if rec:
+                    m_name = str(rec.get("mode") or "none")
+                    mode_counts[m_name] = mode_counts.get(m_name, 0) + 1
+                ext_logits = (rec.get("logits") or {}) if rec else {}
+                i2i_ids, alt_ids, hop_ids, all_ids = _extract_branch_ids(rec)
+                if i2i_ids:
+                    any_i2i = True
+                if alt_ids:
+                    any_alt = True
+                if hop_ids:
+                    any_2hop = True
+                    two_hop_count += 1
+                new_counts.append(len(ext_logits))
+
+                def _eval_subset(subset_ids: list[str]):
+                    c_logits = dict(stage3_map[q]["logits"])
+                    for cid in subset_ids:
+                        if cid in ext_logits:
+                            c_logits[cid] = ext_logits[cid]
+                    return rank_tier1(
+                        pools[q], sr_maps[q], c_logits, cutoff_k=k1, w_r=w_r, z_clip=z_clip, extra_ids=subset_ids
+                    )
+
+                i2i_ranks[q], _ = _eval_subset(i2i_ids)
+                alt_ranks[q], _ = _eval_subset(alt_ids)
+                no2h_ids = [c for c in all_ids if c not in set(hop_ids)]
+                no2h_ranks[q], _ = _eval_subset(no2h_ids)
+                l2_rank[q], l2_s1[q] = _eval_subset(all_ids)
+
+                base_top = list(pools[q][:k1])
+                base_seen = set(base_top)
+                expanded_pools[q] = base_top + [c for c in all_ids if c not in base_seen]
+
+            if any_i2i:
+                s_i2i, _ = _eval_rankings(
+                    dataset_name, i2i_ranks, q_by_id, labels, baseline_primary=sub_base, seed=seed, bootstrap=bootstrap
                 )
-                l2_rank[q] = rk
-                l2_s1[q] = s1
+                results.append({"method": "+Lever 2 (Real-I2I only)", **s_i2i})
+            if any_alt:
+                s_alt, _ = _eval_rankings(
+                    dataset_name, alt_ranks, q_by_id, labels, baseline_primary=sub_base, seed=seed, bootstrap=bootstrap
+                )
+                results.append({"method": "+Lever 2 (Rocchio/Reflect)", **s_alt})
+            if any_2hop:
+                s_no2h, _ = _eval_rankings(
+                    dataset_name, no2h_ranks, q_by_id, labels, baseline_primary=sub_base, seed=seed, bootstrap=bootstrap
+                )
+                results.append({"method": "+Lever 2 (No 2-Hop)", **s_no2h})
+
             s_l2, _ = _eval_rankings(
                 dataset_name,
                 l2_rank,
@@ -440,7 +521,18 @@ def evaluate_cache(
                 seed=seed,
                 bootstrap=bootstrap,
             )
-            results.append({"method": "+Lever 2 (Real-I2I/Reflect)", **s_l2})
+            results.append({"method": "+Lever 2 (Full VARE)", **s_l2})
+
+            lever2_stats = {
+                "n": len(stage3_qids),
+                "modes": mode_counts,
+                "two_hop_count": two_hop_count,
+                "mean_new_candidates": float(np.mean(new_counts)) if new_counts else 0.0,
+            }
+            max_exp_k = max((len(p) for p in expanded_pools.values()), default=k1)
+            oracle_exp = compute_oracle_table(dataset_name, expanded_pools, labels, cutoffs=(max_exp_k,))
+            if oracle_exp:
+                oracle_after_lever2 = oracle_exp[0]
 
         # Lever 3A: Counterfactual Contrasting (both worst_case and avg_sigmoid ablation)
         t2_rank: dict[str, list[str]] = dict(l2_rank)
@@ -504,7 +596,13 @@ def evaluate_cache(
             )
             results.append({"method": "+Lever 3B (Dual-Order Critic)", **s_t3})
 
-    return {"dataset": dataset_name, "oracle": oracle_rows, "methods": results}
+    return {
+        "dataset": dataset_name,
+        "oracle": oracle_rows,
+        "oracle_after_lever2": oracle_after_lever2,
+        "lever2_stats": lever2_stats,
+        "methods": results,
+    }
 
 
 def format_report(report: dict) -> str:
@@ -513,7 +611,7 @@ def format_report(report: dict) -> str:
         return f"[cer:eval] {report['error']}"
     ds = report["dataset"]
     primary = _primary_metric(ds)
-    lines_out = [f"=== CER-CIR Evaluation ({ds.upper()}) ===", "", "Oracle Upper Bound (Stage 2 pool):"]
+    lines_out = [f"=== VARE-CIR / CER-CIR Evaluation ({ds.upper()}) ===", "", "Oracle Upper Bound (Stage 2 pool):"]
     lines_out.append(f"{'K':>5} | {'n':>4} | {'Recall@K':>9} | {'GT_Cov':>8} | {'Oracle ' + primary:>14}")
     lines_out.append("-" * 52)
     for row in report["oracle"]:
@@ -521,9 +619,28 @@ def format_report(report: dict) -> str:
             f"{row['K']:>5} | {row['n']:>4} | {row['Recall@K']:>8.2f}% | {row['GT_Coverage']:>7.2f}% | {row[f'Oracle_{primary}']:>13.2f}%"
         )
 
+    oracle_l2 = report.get("oracle_after_lever2")
+    l2_stats = report.get("lever2_stats")
+    if oracle_l2 or l2_stats:
+        lines_out.append("")
+    if oracle_l2:
+        lines_out.append(
+            "Oracle after Lever 2 (verified union, max_K="
+            f"{oracle_l2['K']}): Recall={oracle_l2['Recall@K']:.2f}% | "
+            f"GT_Cov={oracle_l2['GT_Coverage']:.2f}% | "
+            f"Oracle {primary}={oracle_l2[f'Oracle_{primary}']:.2f}%"
+        )
+    if l2_stats:
+        modes_str = ", ".join(f"{k}={v}" for k, v in sorted((l2_stats.get("modes") or {}).items()))
+        lines_out.append(
+            f"Lever 2 Mode Breakdown (n={l2_stats['n']}): {modes_str} | "
+            f"2-hop={l2_stats.get('two_hop_count', 0)} | "
+            f"mean_new={l2_stats.get('mean_new_candidates', 0.0):.1f}"
+        )
+
     lines_out.extend(["", "Ablation & Progression:"])
     if ds == "circo":
-        header = f"{'Method':<30} | {'n':>4} | {'mAP@5':>6} | {'mAP@10':>6} | {'mAP@50':>6} | {'d vs R':>7} | {'fix/brk':>7}"
+        header = f"{'Method':<30} | {'n':>4} | {'mAP@5':>6} | {'mAP@10':>6} | {'mAP@50':>6} | {'R@1':>6} | {'d vs R':>7} | {'fix/brk':>7}"
     elif ds == "cirr":
         header = f"{'Method':<30} | {'n':>4} | {'R@1':>6} | {'R@5':>6} | {'Sub@1':>6} | {'d vs R':>7} | {'fix/brk':>7}"
     else:
@@ -535,7 +652,7 @@ def format_report(report: dict) -> str:
         fb_str = f"{m['fixed']}/{m['broken']}" if "fixed" in m else "   —  "
         if ds == "circo":
             lines_out.append(
-                f"{m['method']:<30} | {m['n']:>4} | {m['mAP@5']:>6.2f} | {m['mAP@10']:>6.2f} | {m['mAP@50']:>6.2f} | {d_str:>7} | {fb_str:>7}"
+                f"{m['method']:<30} | {m['n']:>4} | {m['mAP@5']:>6.2f} | {m['mAP@10']:>6.2f} | {m['mAP@50']:>6.2f} | {m['R@1']:>6.2f} | {d_str:>7} | {fb_str:>7}"
             )
         elif ds == "cirr":
             lines_out.append(

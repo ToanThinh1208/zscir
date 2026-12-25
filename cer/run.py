@@ -20,7 +20,12 @@ from zscir.common import atomic, lines, read, save
 
 from .config import PROMPTS, make_config
 from .index import _load_openclip, compute_i2i_hubness, fast_validate_queries, resolve_or_build_index
-from .retrieval import expand_real_i2i, expand_reflection_t2i, retrieve_role_multivector
+from .retrieval import (
+    expand_contrastive_rocchio,
+    expand_real_i2i,
+    expand_reflection_t2i,
+    retrieve_role_multivector,
+)
 from .schema import parse_cer_initial, parse_reflect
 from .scoring import evaluate_cache, format_report, load_stage2_pools, rank_tier1, rank_tier2_cf
 from .vlm import QwenCERAdapter
@@ -50,11 +55,23 @@ def _append_jsonl_record(path: Path, rec: dict) -> None:
         f.flush()
 
 
+def _merge_record(stage_name: str, existing: dict | None, incoming: dict) -> dict:
+    if existing is None or stage_name != "stage3_global_logits":
+        return incoming
+    merged = dict(existing)
+    merged.update({k: v for k, v in incoming.items() if k != "logits"})
+    logits = dict(existing.get("logits") or {})
+    logits.update(incoming.get("logits") or {})
+    merged["logits"] = logits
+    return merged
+
+
 def _merge_stage_shards(canonical: Path, shard_dir: Path, stage_name: str) -> dict[str, dict]:
     merged = _load_jsonl_map(canonical)
     shard_files = sorted(shard_dir.glob(f"{stage_name}_rank*.jsonl"))
     for sf in shard_files:
-        merged.update(_load_jsonl_map(sf))
+        for qid, rec in _load_jsonl_map(sf).items():
+            merged[qid] = _merge_record(stage_name, merged.get(qid), rec)
     if merged:
         with atomic(canonical) as f:
             for qid in sorted(merged):
@@ -64,10 +81,11 @@ def _merge_stage_shards(canonical: Path, shard_dir: Path, stage_name: str) -> di
     return merged
 
 
-def _make_clip_text_encoder(cfg: dict):
+def _make_clip_text_encoder(cfg: dict, device: str | None = None):
     import torch
 
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    if device is None:
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
     model, _, tokenizer = _load_openclip(cfg, device)
     batch_size = int(cfg.get("clip_text_batch", 64))
 
@@ -108,7 +126,7 @@ def _run_stage1_worker(ds, queries: list[dict], vlm: QwenCERAdapter, out_path: P
         raw = vlm.generate_json(
             prompt,
             [ref_img],
-            max_new_tokens=int(cfg.get("max_new_tokens", 512)),
+            max_new_tokens=int(cfg.get("max_new_tokens", 96)),
             max_pixels=int(cfg.get("init_max_pixels", 401408)),
         )
         parsed = parse_cer_initial(raw, q["instruction"])
@@ -155,6 +173,7 @@ def run_stage2_retrieval(
             encode_texts,
             cfg,
             hubness=hubness,
+            instruction=q["instruction"],
         )
         valid_qids.append(qid)
         pools[qid] = res["pool_ids"]
@@ -181,39 +200,83 @@ def _run_stage3_worker(
     cfg: dict,
     *,
     prompt_mode: str | None = None,
+    canonical_map: dict[str, dict] | None = None,
 ) -> None:
-    done_ids = set(_load_jsonl_map(out_path))
-    pending = [q for q in queries if q["id"] not in done_ids and q["id"] in pools and q["id"] in stage1_map]
+    """Score Stage 3 Global Log-Odds with per-`(qid, cid)` incremental resume."""
     k1 = int(cfg.get("k1", 50))
     max_pixels = int(cfg.get("verify_max_pixels", 150528))
     bs = int(cfg.get("verify_batch_size", 4))
+    mode_used = prompt_mode or cfg.get("verify_prompt_mode", "ref_cand")
+
+    prev_map: dict[str, dict] = {}
+    if canonical_map:
+        for qid, rec in canonical_map.items():
+            prev_map[qid] = _merge_record("stage3_global_logits", prev_map.get(qid), rec)
+    for qid, rec in _load_jsonl_map(out_path).items():
+        prev_map[qid] = _merge_record("stage3_global_logits", prev_map.get(qid), rec)
+
+    pending: list[tuple[dict, list[str], dict[str, float]]] = []
+    for q in queries:
+        qid = q["id"]
+        if qid not in pools or qid not in stage1_map:
+            continue
+        cands = pools[qid][:k1]
+        prev_logits = dict((prev_map.get(qid) or {}).get("logits") or {})
+        missing = [cid for cid in cands if cid not in prev_logits]
+        if missing:
+            pending.append((q, missing, prev_logits))
+
     t0 = perf_counter()
     pairs_done = 0
 
-    for idx, q in enumerate(pending, start=1):
+    for idx, (q, missing_cands, prev_logits) in enumerate(pending, start=1):
         qid = q["id"]
         hyp = stage1_map[qid]
-        use_ref, prompt = _format_global_prompt(cfg, q, hyp, prompt_mode=prompt_mode)
-        cands = pools[qid][:k1]
+        use_ref, prompt = _format_global_prompt(cfg, q, hyp, prompt_mode=mode_used)
         ref_img = ds.gallery[q["reference"]].open() if use_ref else None
         items = []
-        for cid in cands:
+        for cid in missing_cands:
             c_img = ds.gallery[cid].open()
             items.append(([ref_img, c_img] if use_ref else [c_img], prompt))
         scores = vlm.score_yesno_batch(items, max_pixels=max_pixels, batch_size=bs)
+        merged_logits = dict(prev_logits)
+        for cid, s in zip(missing_cands, scores):
+            merged_logits[cid] = float(s)
         rec = {
             "id": qid,
-            "prompt_mode": prompt_mode or cfg.get("verify_prompt_mode", "ref_cand"),
-            "logits": {cid: float(s) for cid, s in zip(cands, scores)},
+            "prompt_mode": mode_used,
+            "logits": merged_logits,
         }
         _append_jsonl_record(out_path, rec)
-        pairs_done += len(cands)
+        pairs_done += len(missing_cands)
         if idx % 10 == 0 or idx == len(pending):
             dt = perf_counter() - t0
             print(
                 f"[cer:stage3] {idx}/{len(pending)} ({dt / max(1, pairs_done) * 1000:.0f} ms/pair, {dt:.1f}s)",
                 flush=True,
             )
+
+
+def _select_hard_negatives(
+    pool_ids: list[str],
+    l_glob: dict[str, float],
+    *,
+    top_m: int = 20,
+    max_k: int = 10,
+    neg_tau: float = -1.0,
+) -> list[str]:
+    """Select top Stage 2 candidates strongly rejected by the Stage 3 VLM."""
+    top_slice = [cid for cid in pool_ids[:top_m] if cid in l_glob]
+    strong = sorted((cid for cid in top_slice if float(l_glob[cid]) <= neg_tau), key=lambda c: float(l_glob[c]))
+    picked = strong[:max_k]
+    if len(picked) < min(3, max_k):
+        picked_set = set(picked)
+        backfill = sorted(
+            (cid for cid in top_slice if cid not in picked_set and float(l_glob[cid]) < 0.0),
+            key=lambda c: float(l_glob[c]),
+        )
+        picked.extend(backfill[: min(3, max_k) - len(picked)])
+    return picked
 
 
 def _run_lever2_worker(
@@ -232,6 +295,7 @@ def _run_lever2_worker(
     *,
     encode_texts=None,
 ) -> None:
+    """Lever 2 v2 (Main Model): 3-regime adaptive Real-I2I + Contrastive Rocchio + 2-Hop Rescue."""
     done_ids = set(_load_jsonl_map(out_path))
     pending = [
         q
@@ -242,41 +306,91 @@ def _run_lever2_worker(
         return
     lookup = {iid: idx for idx, iid in enumerate(gallery_ids)}
     k1 = int(cfg.get("k1", 50))
-    w_r = float(cfg.get("w_r", 0.25))
+    w_r = float(cfg.get("w_r", 0.10))
+    z_clip = float(cfg.get("z_clip", 5.0))
     tau_anchor = float(cfg.get("tau_anchor", 1.5))
+    tau_reflect = float(cfg.get("tau_reflect", 0.0))
     max_anchors = int(cfg.get("max_anchors", 3))
     real_i2i_k = int(cfg.get("real_i2i_k", 20))
-    tau_reflect = float(cfg.get("tau_reflect", 0.0))
+    real_i2i_agg = str(cfg.get("real_i2i_aggregate", "per_anchor_max"))
+    beta_high = float(cfg.get("beta_anchor_high", 0.15))
+    beta_mid = float(cfg.get("beta_anchor_mid", 0.25))
+    hybrid_i2i_k = int(cfg.get("hybrid_i2i_k", 10))
+    hybrid_rocchio_k = int(cfg.get("hybrid_rocchio_k", 10))
+    low_expand_k = int(cfg.get("low_expand_k", 20))
+    low_mode = str(cfg.get("lever2_low_mode", "rocchio"))
+    rocchio_init_alpha = float(cfg.get("rocchio_init_alpha", 0.75))
+    r1_slerp_alpha = float(cfg.get("r1_slerp_alpha", 0.80))
+    rocchio_pos_w = float(cfg.get("rocchio_pos_weight", 0.35))
+    rocchio_neg_w_mid = float(cfg.get("rocchio_neg_weight_mid", 0.25))
+    rocchio_neg_w_low = float(cfg.get("rocchio_neg_weight_low", 0.30))
+    rocchio_neg_top_m = int(cfg.get("rocchio_neg_top_m", 20))
+    rocchio_neg_max_k = int(cfg.get("rocchio_neg_max_k", 10))
+    rocchio_neg_tau = float(cfg.get("rocchio_neg_tau", -1.0))
+    enable_2hop = bool(cfg.get("enable_2hop_rescue", True))
+    two_hop_k = int(cfg.get("two_hop_k", 10))
     reflect_fb_k = int(cfg.get("reflect_feedback_k", 3))
     reflect_new_k = int(cfg.get("reflect_new_k", 15))
     max_pixels = int(cfg.get("verify_max_pixels", 150528))
     bs = int(cfg.get("verify_batch_size", 4))
-    hub_gamma = float(cfg.get("hubness_gamma", 0.25))
+    hub_gamma = float(cfg.get("hubness_gamma", 0.0))
+
+    def _get_text_encoder():
+        nonlocal encode_texts
+        if encode_texts is None:
+            # Keep CLIP text encoding on CPU so Qwen2.5-VL-7B keeps full T4 VRAM.
+            encode_texts = _make_clip_text_encoder(cfg, device="cpu")
+        return encode_texts
 
     t0 = perf_counter()
     for idx, q in enumerate(pending, start=1):
         qid = q["id"]
         hyp = stage1_map[qid]
         l_glob = stage3_map[qid]["logits"]
-        t1_rank, _ = rank_tier1(pools[qid], sr_maps[qid], l_glob, cutoff_k=k1, w_r=w_r)
+        t1_rank, _ = rank_tier1(pools[qid], sr_maps[qid], l_glob, cutoff_k=k1, w_r=w_r, z_clip=z_clip)
         already_seen = set(pools[qid][:k1]) | set(l_glob.keys())
         max_l = max(float(v) for v in l_glob.values()) if l_glob else -1e9
         q_pool = ds.pool(q)
+        hard_negs = _select_hard_negatives(
+            pools[qid], l_glob, top_m=rocchio_neg_top_m, max_k=rocchio_neg_max_k, neg_tau=rocchio_neg_tau
+        )
+
+        # Lazily encode q_core and instruction once on CPU for semantic steering / Rocchio.
+        need_vecs = (
+            (max_l >= tau_anchor and beta_high > 0.0)
+            or (max_l < tau_anchor and (low_mode == "rocchio" or max_l >= tau_reflect))
+        )
+        q_core_vec = None
+        instr_vec = None
+        if need_vecs:
+            enc = _get_text_encoder()
+            q_core_text = str(hyp.get("q_core") or q["instruction"])
+            instr_text = str(q["instruction"])
+            if q_core_text == instr_text:
+                v0 = enc([q_core_text])[0]
+                q_core_vec = v0
+                instr_vec = v0
+            else:
+                vs = enc([q_core_text, instr_text])
+                q_core_vec, instr_vec = vs[0], vs[1]
 
         mode = "none"
-        new_ids: list[str] = []
         anchor_ids: list[str] = []
-        q_reflect = None
+        q_reflect: str | None = None
+        new_ids_i2i: list[str] = []
+        new_ids_rocchio: list[str] = []
+        new_ids_reflect: list[str] = []
+        new_ids_2hop: list[str] = []
 
         if max_l >= tau_anchor:
-            # Lever 2A: Verified-Anchor Real-I2I
+            # Regime 1: High confidence -> Semantic-Guided Per-Anchor Real-I2I
             mode = "real_i2i"
             candidates = [cid for cid in t1_rank if cid in l_glob and float(l_glob[cid]) >= tau_anchor][:max_anchors]
             if not candidates:
                 candidates = t1_rank[:1]
             anchor_ids = candidates
             weights = [max(1e-3, float(l_glob[c]) - tau_anchor + 1.0) for c in candidates]
-            new_ids, _ = expand_real_i2i(
+            new_ids_i2i, _ = expand_real_i2i(
                 q_pool,
                 vectors,
                 lookup,
@@ -285,22 +399,63 @@ def _run_lever2_worker(
                 weights,
                 already_seen,
                 top_k=real_i2i_k,
+                q_core_vec=q_core_vec,
+                beta_anchor=beta_high,
+                aggregate=real_i2i_agg,
                 hubness=hubness,
                 hubness_gamma=hub_gamma,
             )
-        elif max_l < tau_reflect:
-            # Lever 2B: Counterfactual-Guided Reflection
+        elif max_l >= tau_reflect:
+            # Regime 2: Borderline / near-miss -> Hybrid (Per-Anchor Real-I2I + Contrastive Rocchio)
+            mode = "hybrid"
+            candidates = [cid for cid in t1_rank if cid in l_glob][: min(2, max_anchors)]
+            anchor_ids = candidates
+            weights = [max(0.1, float(l_glob[c]) - tau_reflect + 0.5) for c in candidates]
+            new_ids_i2i, _ = expand_real_i2i(
+                q_pool,
+                vectors,
+                lookup,
+                q["reference"],
+                candidates,
+                weights,
+                already_seen,
+                top_k=hybrid_i2i_k,
+                q_core_vec=q_core_vec,
+                beta_anchor=beta_mid,
+                aggregate=real_i2i_agg,
+                hubness=hubness,
+                hubness_gamma=hub_gamma,
+            )
+            seen_after_i2i = already_seen | set(new_ids_i2i)
+            new_ids_rocchio, _ = expand_contrastive_rocchio(
+                q_pool,
+                vectors,
+                lookup,
+                q["reference"],
+                q_core_vec,
+                instr_vec,
+                candidates,
+                weights,
+                hard_negs,
+                seen_after_i2i,
+                top_k=hybrid_rocchio_k,
+                init_alpha=rocchio_init_alpha,
+                r1_alpha=r1_slerp_alpha,
+                pos_weight=rocchio_pos_w,
+                neg_weight=rocchio_neg_w_mid,
+                use_r1_branch=False,
+                hubness=hubness,
+                hubness_gamma=hub_gamma,
+            )
+        elif low_mode == "reflect":
+            # Optional Regime 3 ablation: VLM 4-image reflection + ref-preserving SLERP retrieval
             mode = "reflect"
-            if encode_texts is None:
-                encode_texts = _make_clip_text_encoder(cfg)
             ref_img = ds.gallery[q["reference"]].open()
             fb_ids = t1_rank[:reflect_fb_k]
             fb_imgs = [ds.gallery[c].open() for c in fb_ids]
-            cf_hint = "; ".join(c["text"] for c in (hyp.get("counterfactuals") or []) if c.get("text")) or "wrong detail"
             r_prompt = PROMPTS["reflect"].format(
                 instruction=q["instruction"],
                 q_core=hyp["q_core"],
-                cf_hint=cf_hint,
             )
             raw_r = vlm.generate_json(
                 r_prompt,
@@ -310,36 +465,100 @@ def _run_lever2_worker(
             )
             parsed_r = parse_reflect(raw_r, hyp["q_core"])
             q_reflect = parsed_r["q_reflect"]
-            new_ids, _ = expand_reflection_t2i(
+            new_ids_reflect, _ = expand_reflection_t2i(
                 q_pool,
                 vectors,
                 lookup,
                 q["reference"],
                 parsed_r["q_reflect"],
                 parsed_r["edit_phrases"],
-                encode_texts,
+                _get_text_encoder(),
                 already_seen,
                 top_k=reflect_new_k,
                 hubness=hubness,
                 hubness_gamma=hub_gamma,
             )
+        else:
+            # Regime 3 default (minimal-load): Negative-Contrastive Rocchio + R1-SLERP rescue branch
+            mode = "rocchio_neg"
+            new_ids_rocchio, _ = expand_contrastive_rocchio(
+                q_pool,
+                vectors,
+                lookup,
+                q["reference"],
+                q_core_vec,
+                instr_vec,
+                [],
+                [],
+                hard_negs,
+                already_seen,
+                top_k=low_expand_k,
+                init_alpha=rocchio_init_alpha,
+                r1_alpha=r1_slerp_alpha,
+                pos_weight=0.0,
+                neg_weight=rocchio_neg_w_low,
+                use_r1_branch=True,
+                hubness=hubness,
+                hubness_gamma=hub_gamma,
+            )
 
+        new_ids = list(dict.fromkeys([*new_ids_i2i, *new_ids_rocchio, *new_ids_reflect]))
         extra_logits: dict[str, float] = {}
-        if new_ids:
-            use_ref, prompt = _format_global_prompt(cfg, q, hyp)
-            ref_img = ds.gallery[q["reference"]].open() if use_ref else None
+        use_ref, prompt = _format_global_prompt(cfg, q, hyp)
+        ref_img = ds.gallery[q["reference"]].open() if (use_ref and (new_ids or enable_2hop)) else None
+
+        def _score_ids(cand_list: list[str]) -> dict[str, float]:
+            if not cand_list:
+                return {}
             items = [
                 ([ref_img, ds.gallery[cid].open()] if use_ref else [ds.gallery[cid].open()], prompt)
-                for cid in new_ids
+                for cid in cand_list
             ]
             scores = vlm.score_yesno_batch(items, max_pixels=max_pixels, batch_size=bs)
-            extra_logits = {cid: float(s) for cid, s in zip(new_ids, scores)}
+            return {cid: float(s) for cid, s in zip(cand_list, scores)}
+
+        if new_ids:
+            extra_logits.update(_score_ids(new_ids))
+
+        # 2-Hop Rescue (0 VLM generation): expand Real-I2I around newly discovered high-confidence anchors.
+        if enable_2hop and mode in ("hybrid", "rocchio_neg", "reflect") and extra_logits:
+            rescued = sorted(
+                ((cid, score) for cid, score in extra_logits.items() if score >= tau_anchor),
+                key=lambda item: -item[1],
+            )[:2]
+            if rescued:
+                hop_anchors = [cid for cid, _ in rescued]
+                hop_weights = [max(1e-3, sc - tau_anchor + 1.0) for _, sc in rescued]
+                seen_hop = already_seen | set(new_ids)
+                new_ids_2hop, _ = expand_real_i2i(
+                    q_pool,
+                    vectors,
+                    lookup,
+                    q["reference"],
+                    hop_anchors,
+                    hop_weights,
+                    seen_hop,
+                    top_k=two_hop_k,
+                    q_core_vec=q_core_vec,
+                    beta_anchor=beta_high,
+                    aggregate=real_i2i_agg,
+                    hubness=hubness,
+                    hubness_gamma=hub_gamma,
+                )
+                if new_ids_2hop:
+                    extra_logits.update(_score_ids(new_ids_2hop))
+                    new_ids = list(dict.fromkeys([*new_ids, *new_ids_2hop]))
 
         rec = {
             "id": qid,
             "mode": mode,
             "anchors": anchor_ids,
             "q_reflect": q_reflect,
+            "hard_neg_count": len(hard_negs),
+            "new_ids_i2i": new_ids_i2i,
+            "new_ids_rocchio": new_ids_rocchio,
+            "new_ids_reflect": new_ids_reflect,
+            "new_ids_2hop": new_ids_2hop,
             "new_ids": new_ids,
             "logits": extra_logits,
         }
@@ -490,13 +709,15 @@ def _dispatch_parallel_stage(
     mode: str,
     gpus: list[int],
     extra_args: list[str] | None = None,
+    *,
+    force_qids: list[str] | None = None,
 ) -> dict[str, dict]:
     canonical = out_dir / f"{stage_name}.jsonl"
     shard_dir = out_dir / ".shards"
     shard_dir.mkdir(parents=True, exist_ok=True)
     # Recover any leftover shards from an interrupted previous run first
     merged_pre = _merge_stage_shards(canonical, shard_dir, stage_name)
-    todo = [qid for qid in pending_qids if qid not in merged_pre]
+    todo = list(force_qids) if force_qids is not None else [qid for qid in pending_qids if qid not in merged_pre]
     if not todo:
         print(f"[cer:{stage_name}] Already complete ({len(merged_pre)} queries cached).", flush=True)
         return merged_pre
@@ -630,7 +851,18 @@ def _worker_main(args) -> None:
     elif args.worker == "stage3_global_logits":
         stage1_map = _load_jsonl_map(out_dir / "stage1_hypotheses.jsonl")
         pools, _ = load_stage2_pools(out_dir / "stage2_pools.npz")
-        _run_stage3_worker(ds, queries, stage1_map, pools, vlm, shard_out, cfg, prompt_mode=args.verify_prompt_mode)
+        canonical_map = _load_jsonl_map(out_dir / "stage3_global_logits.jsonl")
+        _run_stage3_worker(
+            ds,
+            queries,
+            stage1_map,
+            pools,
+            vlm,
+            shard_out,
+            cfg,
+            prompt_mode=args.verify_prompt_mode,
+            canonical_map=canonical_map,
+        )
     elif args.worker == "lever2_expansion_logits":
         gallery_ids = read(out_dir / "index" / "gallery_ids.json")
         vectors = np.load(out_dir / "index" / "embeddings.npy", allow_pickle=False)
@@ -669,12 +901,17 @@ def main() -> None:
     parser.add_argument("--mode", default="full", choices=("full", "smoke", "dev", "pilot"))
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--stages", default="index,stage1,stage2,stage3,lever2,stage4,stage5,eval")
+    parser.add_argument("--stages", default="index,stage1,stage2,stage3,lever2,eval")
     parser.add_argument("--prev-index", action="append", default=[])
     parser.add_argument("--max-queries", type=int)
     parser.add_argument("--ab-prompt-check", type=int, default=0)
     parser.add_argument("--k1", type=int)
     parser.add_argument("--k2", type=int)
+    parser.add_argument("--hubness-gamma", type=float)
+    parser.add_argument("--w-r", type=float)
+    parser.add_argument("--lever2-low-mode", choices=("rocchio", "reflect"))
+    parser.add_argument("--real-i2i-aggregate", choices=("per_anchor_max", "centroid"))
+    parser.add_argument("--disable-2hop", action="store_true")
     parser.add_argument("--verify-max-pixels", type=int)
     parser.add_argument("--verify-prompt-mode", choices=("ref_cand", "cand_qcore"))
     parser.add_argument("--gpus", default="")
@@ -694,9 +931,15 @@ def main() -> None:
     overrides = {
         "k1": args.k1,
         "k2": args.k2,
+        "hubness_gamma": args.hubness_gamma,
+        "w_r": args.w_r,
+        "lever2_low_mode": args.lever2_low_mode,
+        "real_i2i_aggregate": args.real_i2i_aggregate,
         "verify_max_pixels": args.verify_max_pixels,
         "verify_prompt_mode": args.verify_prompt_mode,
     }
+    if args.disable_2hop:
+        overrides["enable_2hop_rescue"] = False
     cfg = make_config(overrides)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -720,13 +963,16 @@ def main() -> None:
         gallery_ids, vectors = resolve_or_build_index(
             ds, data_dir, index_dir, cfg, prev_index_dirs=[Path(p) for p in args.prev_index], gpus=gpus
         )
-        hubness = compute_i2i_hubness(
-            vectors,
-            k=int(cfg.get("hubness_k", 20)),
-            cache_path=index_dir / "hubness.npy",
-            sample_size=int(cfg.get("hubness_sample_size", 4096)),
-            seed=int(cfg.get("seed", 17)),
-        )
+        if float(cfg.get("hubness_gamma", 0.0)) > 0.0:
+            hubness = compute_i2i_hubness(
+                vectors,
+                k=int(cfg.get("hubness_k", 20)),
+                cache_path=index_dir / "hubness.npy",
+                sample_size=int(cfg.get("hubness_sample_size", 4096)),
+                seed=int(cfg.get("seed", 17)),
+            )
+        else:
+            hubness = None
 
     def _print_eval():
         if (out_dir / "stage2_pools.npz").is_file():
@@ -751,8 +997,34 @@ def main() -> None:
 
     if "stage3" in stages:
         extra = ["--verify-prompt-mode", args.verify_prompt_mode] if args.verify_prompt_mode else None
+        # Compute per-(qid, cid) missing candidates so increasing K1 reuses cached logits.
+        shard_dir = out_dir / ".shards"
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        existing_s3 = _merge_stage_shards(out_dir / "stage3_global_logits.jsonl", shard_dir, "stage3_global_logits")
+        k1_eff = int(cfg.get("k1", 50))
+        force_qids: list[str] | None = None
+        if (out_dir / "stage2_pools.npz").is_file():
+            pools_s2, _ = load_stage2_pools(out_dir / "stage2_pools.npz")
+            force_qids = [
+                qid
+                for qid in qids
+                if qid in pools_s2
+                and any(
+                    cid not in ((existing_s3.get(qid) or {}).get("logits") or {})
+                    for cid in pools_s2[qid][:k1_eff]
+                )
+            ]
         _dispatch_parallel_stage(
-            "stage3_global_logits", qids, out_dir, data_dir, cfg, args.dataset, args.mode, gpus, extra_args=extra
+            "stage3_global_logits",
+            qids,
+            out_dir,
+            data_dir,
+            cfg,
+            args.dataset,
+            args.mode,
+            gpus,
+            extra_args=extra,
+            force_qids=force_qids,
         )
         _print_eval()
 

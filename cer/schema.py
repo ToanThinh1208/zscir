@@ -39,7 +39,11 @@ def _extract_q_core_regex(raw: str) -> str:
     if not match:
         match = re.search(r'"q0"\s*:\s*"((?:\\.|[^"\\])+)"', raw)
     if not match:
-        return ""
+        # Handle outputs truncated right before the closing quote.
+        match = re.search(r'"(?:q_core|q0)"\s*:\s*"([^"\n}{]+)', raw)
+        if not match:
+            return ""
+        return _clean_text(match.group(1))
     try:
         return _clean_text(json.loads(f'"{match.group(1)}"'))
     except json.JSONDecodeError:
