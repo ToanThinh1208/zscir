@@ -11,6 +11,10 @@ def metrics(dataset: str, ranking: list[str], label: dict) -> dict[str, float]:
     CIRCO's auxiliary R@1 counts any valid target for internal diagnostics.
     The main CIRCO table uses only mAP, as specified in the protocol.
     """
+    if not isinstance(label, dict) or not label.get("targets"):
+        raise ValueError(
+            "Cannot compute local metrics on unlabeled split (e.g. CIRR test1); export predictions for official server evaluation."
+        )
     targets = set(label["targets"])
     if not targets or not ranking:
         raise ValueError("Empty target set or ranking")

@@ -720,6 +720,8 @@ def _checked(ctx):
 
 
 def evaluate(ctx):
+    if isinstance(getattr(ctx, "data", None), data.InferenceDataset) or ctx.cfg.get("split") == "test1" or ctx.cfg.get("mode") == "test1":
+        raise ValueError("Local evaluation is disabled for CIRR test1.")
     _checked(ctx)
     root = ctx.root
     if ctx.live:

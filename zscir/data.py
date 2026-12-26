@@ -34,6 +34,54 @@ class ImageSpec:
 
 
 @dataclass
+class InferenceDataset:
+    """Unlabeled evaluation split (e.g. CIRR test1) with no targets/labels."""
+
+    name: str
+    split: str
+    queries: list[dict]
+    gallery: dict[str, ImageSpec]
+    pools: dict[str, list[str]]
+    members_by_id: dict[str, list[str]]
+
+    def pool(self, query: dict) -> list[str]:
+        """Return the permitted IDs. The retriever still needs to mask the reference."""
+        return self.pools[query["id"] if self.name == "genecis" else query["group"]]
+
+    def check(self, *, strict: bool = True) -> None:
+        if not self.queries or not self.gallery:
+            raise ValueError("Empty dataset")
+        unique = {q["id"] for q in self.queries}
+        if len(unique) != len(self.queries) or unique != set(self.members_by_id.keys()):
+            raise ValueError("Duplicate query IDs or mismatched query and member IDs")
+        lookup = {}
+        for key, pool in self.pools.items():
+            ids = set(pool)
+            if not ids or len(ids) != len(pool) or not ids.issubset(self.gallery.keys()):
+                raise ValueError(f"Duplicate, missing or invalid gallery IDs in {key}")
+            lookup[key] = ids
+        for q in self.queries:
+            qid, ref = q["id"], q["reference"]
+            if set(q) != {"id", "reference", "instruction", "group"}:
+                raise ValueError(f"Unexpected inference field for {qid}")
+            if not isinstance(q["instruction"], str) or not q["instruction"].strip():
+                raise ValueError(f"Empty instruction for {qid}")
+            pool = lookup[qid if self.name == "genecis" else q["group"]]
+            if ref not in self.gallery or (self.name != "genecis" and ref not in pool):
+                raise ValueError(f"Missing reference {ref} for {qid}")
+            if self.name == "cirr":
+                members = self.members_by_id[qid]
+                if (
+                    len(set(members)) != len(members)
+                    or ref not in members
+                    or not set(members) <= pool
+                ):
+                    raise ValueError(f"Invalid CIRR group for {qid}")
+                if strict and len(members) != 6:
+                    raise ValueError(f"Invalid CIRR group size for {qid}: expected 6, got {len(members)}")
+
+
+@dataclass
 class Dataset:
     name: str
     split: str
@@ -46,7 +94,7 @@ class Dataset:
         """Return the permitted IDs. The retriever still needs to mask the reference."""
         return self.pools[query["id"] if self.name == "genecis" else query["group"]]
 
-    def check(self) -> None:
+    def check(self, *, strict: bool = True) -> None:
         if not self.queries or not self.gallery:
             raise ValueError("Empty dataset")
         unique = {q["id"] for q in self.queries}
@@ -76,12 +124,15 @@ class Dataset:
                 or not set(targets) <= pool
             ):
                 raise ValueError(f"Invalid or missing target ID for {qid}")
-            if self.name == "cirr" and (
-                len(set(members)) != len(members)
-                or ref not in members
-                or not set(targets) <= set(members) <= pool
-            ):
-                raise ValueError(f"Invalid CIRR group for {qid}")
+            if self.name == "cirr":
+                if (
+                    len(set(members)) != len(members)
+                    or ref not in members
+                    or not set(targets) <= set(members) <= pool
+                ):
+                    raise ValueError(f"Invalid CIRR group for {qid}")
+                if strict and self.split != "synthetic" and len(members) != 6:
+                    raise ValueError(f"Invalid CIRR group size for {qid}: expected 6, got {len(members)}")
 
 
 def read_json(path: Path):
@@ -103,8 +154,10 @@ def image_id(value) -> str:
 
 
 def relative_path(value: str) -> Path:
+    if not isinstance(value, str) or not value.strip() or "\\" in value:
+        raise ValueError(f"Invalid relative image path {value!r}")
     path = Path(value)
-    if path.is_absolute() or ".." in path.parts or not path.name:
+    if path.is_absolute() or path.drive or ".." in path.parts or not path.name:
         raise ValueError(f"Invalid relative image path {value!r}")
     return path
 
@@ -152,22 +205,26 @@ def sample_smoke_queries(
 
 def load_dataset(
     dataset: str, root: Path, mode: str, seed: int = 17, *, strict: bool = True
-) -> Dataset:
+) -> Dataset | InferenceDataset:
     """Read official metadata. strict=False relaxes counts only for local fixtures."""
     from . import circo, cirr, fashioniq, genecis
 
     readers = {"cirr": cirr, "circo": circo, "fashioniq": fashioniq, "genecis": genecis}
     if dataset not in readers:
         raise ValueError(f"Unsupported dataset {dataset}")
-    if mode not in ("full", "smoke") and (dataset != "cirr" or mode not in cirr.TRAIN_SIZES):
-        raise ValueError("Only CIRR train supports dev/pilot. Use smoke or full for other datasets.")
+    if mode not in ("full", "smoke") and (
+        dataset != "cirr" or (mode not in cirr.TRAIN_SIZES and mode != "test1")
+    ):
+        raise ValueError(
+            "Only CIRR supports dev/pilot (train) and test1. Use smoke or full for other datasets."
+        )
     data = readers[dataset].read(Path(root), mode, seed, strict)
     data.gallery = dict(sorted(data.gallery.items()))
-    data.check()
+    data.check(strict=strict)
     return data
 
 
-def validate_images(dataset: Dataset, missing_path: Path) -> str:
+def validate_images(dataset: Dataset | InferenceDataset, missing_path: Path) -> str:
     """Decode every image and fingerprint the content and crop, independent of mount path."""
     items = sorted(dataset.gallery.items())
 

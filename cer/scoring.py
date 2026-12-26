@@ -359,6 +359,8 @@ def evaluate_cache(
     bootstrap: int = 2000,
 ) -> dict:
     """Evaluate all available CER-CIR stages purely on CPU from cached JSONL/NPZ files."""
+    if labels is None or not labels:
+        raise ValueError("Local scoring is disabled when labels are absent (e.g. CIRR test1).")
     cache_dir = Path(cache_dir)
     stage2_path = cache_dir / "stage2_pools.npz"
     if not stage2_path.is_file():
