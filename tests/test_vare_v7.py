@@ -544,21 +544,51 @@ class CircoTestAndBenchmarksTests(unittest.TestCase):
                 self.assertIn("circo_test/predictions/circo_test_predictions.json", names)
                 self.assertIn("circo_test/predictions/circo_test_submission.zip", names)
 
-    def test_v7_notebooks_compile_and_default_to_circo(self):
-        for nb_name in ("VARE_V7_Replay.ipynb", "VARE_V7_Live.ipynb"):
-            nb_path = PROJECT / "notebook" / nb_name
-            self.assertTrue(nb_path.is_file())
-            book = json.loads(nb_path.read_text())
-            code_cells = ["".join(c["source"]) for c in book["cells"] if c["cell_type"] == "code"]
-            all_code = "\n".join(code_cells)
-            self.assertIn("DATASET = 'circo'", all_code)
-            for cell_src in code_cells:
-                compile(cell_src, str(nb_path), "exec")
-            if nb_name == "VARE_V7_Live.ipynb":
-                self.assertIn("RUN_TEST = False", all_code)
-                self.assertIn("test1", all_code)
-                self.assertIn("autotest", code_cells[-1])
-                self.assertIn("checkpoints_zip", code_cells[-1])
+    def test_single_notebook_fresh_and_resume(self):
+        folder = PROJECT / "notebook"
+        self.assertEqual(sorted(p.name for p in folder.glob("VARE_V7*.ipynb")), ["VARE_V7.ipynb"])
+        nb = json.loads((folder / "VARE_V7.ipynb").read_text())
+        code = [compile("".join(c["source"]), "VARE_V7.ipynb", "exec")
+                for c in nb["cells"] if c["cell_type"] == "code"]
+        env = {}
+        exec(code[0], env)
+        self.assertIs(env["RESUME"], False)
+        self.assertEqual(env["DATASET"], "circo")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env.update(PROJECT_DIR=PROJECT, DATA_DIR=root, CHECKPOINT=root / "ignored.zip")
+            with mock.patch.object(Path, "cwd", return_value=root):
+                exec(code[1], env)
+            env.update(INPUT=root / "input", OUTPUTS=root / "out")
+            env["OUTPUTS"].mkdir(exist_ok=True)
+            save(root / "annotations/val.json", [])
+            exec(code[2], env)
+            first = env["OUT_ROOT"]
+            self.assertEqual(env["PREV"], [])
+            exec(code[2], env)
+            self.assertNotEqual(first, env["OUT_ROOT"])
+            env.update(RESUME=True, CHECKPOINT=None)
+            with self.assertRaises(FileNotFoundError):
+                exec(code[2], env)
+            ckpt = first / "circo_smoke_m2_margin_checkpoint_latest.zip"
+            _, digest, _ = config.resolve_config(policy_name="m2_margin")
+            with zipfile.ZipFile(ckpt, "w") as z:
+                z.writestr("manifest.json", json.dumps(dict(
+                    dataset="circo", split="smoke", policy="m2_margin", config_hash=digest,
+                    run_id="previous", updated_at="2026-12-26T00:00:00Z")))
+            exec(code[2], env)
+            self.assertEqual(env["PREV"], ["--prev-checkpoint-zip", ckpt])
+            self.assertIn("previous", env["COMMON"])
+            env["run_v7"] = mock.Mock()
+            exec(code[3], env)
+            exec(code[4], env)
+            calls = env["run_v7"].call_args_list
+            self.assertEqual([c.args[0] for c in calls], ["live", "autotest"])
+            self.assertIn(ckpt, calls[0].args)
+            self.assertNotIn("--run-test", calls[1].args)
+            env.update(POLICY="m1_m2", CHECKPOINT=ckpt)
+            with self.assertRaises(FileNotFoundError):
+                exec(code[2], env)
 
 
 class ReviewFixRegressionTests(unittest.TestCase):

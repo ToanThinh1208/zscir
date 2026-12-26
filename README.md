@@ -10,7 +10,7 @@
 - Xác minh toàn bộ kho ảnh bằng VLM quá tốn chi phí GPU.
 - **VARE-CIR** kết hợp `OpenCLIP ViT-B/32` và `Qwen2.5-VL-7B-Instruct` (NF4): truy hồi đa nhánh (SLERP + T2I + R1-SLERP), xác minh `Yes/No` log-odds trên top ứng viên, rồi mở rộng quanh các ảnh neo đã xác minh (Real-I2I + Contrastive Rocchio + 2-Hop Rescue).
   - **V6.1 (`cer/`)**: bản đối chứng cố định.
-  - **V7 (`zscir/vare_v7/`)**: tối ưu chi phí và bảo vệ thứ hạng bằng các cờ policy độc lập (M1 dừng sớm, M2 skip/margin, M3 ablation), hỗ trợ Replay CPU, lưu checkpoint ZIP và cho phép chạy Test sau Val khi bật `RUN_TEST`.
+  - **V7 (`zscir/vare_v7/`)**: tối ưu chi phí và bảo vệ thứ hạng bằng các cờ policy độc lập (M1 dừng sớm, M2 skip/margin, M3 ablation), hỗ trợ Replay CPU, lưu checkpoint ZIP và cho phép chạy Test sau Val khi chọn `MODE = "full_test"`.
 
 ## Các bộ dữ liệu đánh giá
 
@@ -27,5 +27,5 @@ Chi tiết nguồn và cấu trúc dữ liệu xem [docs/data.md](docs/data.md).
 
 - **Dữ liệu & EDA**: [01_Prepare_Datasets.ipynb](notebook/01_Prepare_Datasets.ipynb), [02_Dataset_EDA.ipynb](notebook/02_Dataset_EDA.ipynb)
 - **V6.1 đối chứng**: [CER_CIR_Pilot_Kaggle.ipynb](notebook/CER_CIR_Pilot_Kaggle.ipynb)
-- **V7**: [VARE_V7_Replay.ipynb](notebook/VARE_V7_Replay.ipynb) (CPU), [VARE_V7_Live.ipynb](notebook/VARE_V7_Live.ipynb) (Kaggle T4×2, mặc định `DATASET = 'circo'`)
+- **V7**: [VARE_V7.ipynb](notebook/VARE_V7.ipynb) · `RESUME = False` chạy mới, `True` tiếp tục từ ZIP. Hàm `replay_v61` ở ô 2 dùng cho CPU.
 - **Kiểm thử CPU**: `python -m unittest discover -s tests`
