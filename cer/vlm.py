@@ -149,6 +149,8 @@ class QwenCERAdapter:
         self._processor = None
         self.yes_ids: list[int] = []
         self.no_ids: list[int] = []
+        # Enabled by V7 workers only. Counts successful verification forwards.
+        self.verify_gpu_seconds: float | None = None
         self._kv_cache_ok: bool | None = None  # None = untested, True/False after self-test
 
     def load(self) -> "QwenCERAdapter":
@@ -284,7 +286,16 @@ class QwenCERAdapter:
                         return_tensors="pt",
                     )
                     gpu_inputs = inputs.to(self.device)
+                    if self.verify_gpu_seconds is not None:
+                        stream = torch.cuda.current_stream(self.device)
+                        start = torch.cuda.Event(enable_timing=True)
+                        end = torch.cuda.Event(enable_timing=True)
+                        start.record(stream)
                     outputs = self._vlm(**gpu_inputs, use_cache=False)
+                    if self.verify_gpu_seconds is not None:
+                        end.record(stream)
+                        end.synchronize()
+                        self.verify_gpu_seconds += start.elapsed_time(end) / 1000.0
                     scores = compute_binary_log_odds(outputs.logits[:, -1, :], self.yes_ids, self.no_ids)
                 results.extend(scores)
                 pos += len(chunk)

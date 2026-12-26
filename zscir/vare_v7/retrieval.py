@@ -123,9 +123,14 @@ def resolve_or_build_v7_index(
         )
     if zip_dir is not None:
         zipper = CheckpointZipper(zip_dir)
-        idx_zip = zipper.zip_dir / f"{ds.name}_clip_index.zip"
-        if not idx_zip.is_file():
-            zipper.pack_index_zip(idx_dir, ds.name)
+        # CIRR train, dev and test1 have different galleries.
+        tag = f"{ds.name}_{ds.split}" if ds.name == "cirr" else ds.name
+        idx_zip = zipper.zip_dir / f"{tag}_clip_index.zip"
+        if not idx_zip.is_file() or any(
+            (idx_dir / name).stat().st_mtime_ns > idx_zip.stat().st_mtime_ns
+            for name in ("gallery_ids.json", "embeddings.npy")
+        ):
+            zipper.pack_index_zip(idx_dir, tag)
     return gallery_ids, vectors, hubness
 
 

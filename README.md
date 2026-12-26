@@ -1,5 +1,7 @@
 # ZSCIR — VARE-CIR (V6.1 & V7)
 
+[Logic V7, cách chạy và kiểm chứng](docs/VARE_CIR_V7.md)
+
 ## Bài toán & Motivation
 
 **Zero-Shot Composed Image Retrieval (ZS-CIR)** nhận đầu vào là một **ảnh tham chiếu** và **yêu cầu chỉnh sửa bằng văn bản**, sau đó xếp hạng các ảnh đích phù hợp nhất trong kho ảnh mà **không cần huấn luyện lại mô hình**.
@@ -8,7 +10,7 @@
 - Xác minh toàn bộ kho ảnh bằng VLM quá tốn chi phí GPU.
 - **VARE-CIR** kết hợp `OpenCLIP ViT-B/32` và `Qwen2.5-VL-7B-Instruct` (NF4): truy hồi đa nhánh (SLERP + T2I + R1-SLERP), xác minh `Yes/No` log-odds trên top ứng viên, rồi mở rộng quanh các ảnh neo đã xác minh (Real-I2I + Contrastive Rocchio + 2-Hop Rescue).
   - **V6.1 (`cer/`)**: bản đối chứng cố định.
-  - **V7 (`zscir/vare_v7/`)**: tối ưu chi phí và bảo vệ thứ hạng bằng các cờ policy độc lập (M1 dừng sớm, M2 skip/margin, M3 ablation), hỗ trợ Replay CPU, lưu checkpoint ZIP nguyên tử tự resume và tự động chạy Test/export ở cell cuối.
+  - **V7 (`zscir/vare_v7/`)**: tối ưu chi phí và bảo vệ thứ hạng bằng các cờ policy độc lập (M1 dừng sớm, M2 skip/margin, M3 ablation), hỗ trợ Replay CPU, lưu checkpoint ZIP và cho phép chạy Test sau Val khi bật `RUN_TEST`.
 
 ## Các bộ dữ liệu đánh giá
 

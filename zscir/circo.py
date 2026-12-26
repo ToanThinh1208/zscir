@@ -29,22 +29,7 @@ def read(root: Path, mode: str, seed: int, strict: bool) -> Dataset:
         if iid in gallery:
             raise ValueError(f"Duplicate COCO ID {iid}")
         gallery[iid] = ImageSpec(coco / "unlabeled2017" / relative_path(info["file_name"]))
-    queries, labels = [], {}
-    for row in rows:
-        qid = image_id(row["id"])
-        queries.append(
-            dict(
-                id=qid,
-                reference=image_id(row["reference_img_id"]),
-                instruction=row["relative_caption"],
-                group="circo",
-            )
-        )
-        targets = [image_id(i) for i in row["gt_img_ids"]]
-        if "target_img_id" in row and image_id(row["target_img_id"]) not in targets:
-            raise ValueError(f"Missing primary target in CIRCO ground truth for {qid}")
-        labels[qid] = dict(targets=targets, members=[])
-    queries.sort(key=lambda q: q["id"])
+    queries, labels = parse_val(rows)
     if mode == "smoke":
         queries = sample_smoke_queries(queries, None, seed)
         labels = {q["id"]: labels[q["id"]] for q in queries}
@@ -58,3 +43,26 @@ def read(root: Path, mode: str, seed: int, strict: bool) -> Dataset:
         gallery = {k: v for k, v in gallery.items() if k in keep}
         return Dataset("circo", "smoke", queries, labels, gallery, {"circo": sorted(gallery)})
     return Dataset("circo", "val", queries, labels, gallery, {"circo": sorted(gallery)})
+
+
+def parse_val(rows):
+    """Shared annotation parsing for live evaluation and image-free cache replay."""
+    queries, labels = [], {}
+    for row in rows:
+        qid = image_id(row["id"])
+        if qid in labels:
+            raise ValueError(f"Duplicate CIRCO query {qid}")
+        queries.append(
+            dict(
+                id=qid,
+                reference=image_id(row["reference_img_id"]),
+                instruction=row["relative_caption"],
+                group="circo",
+            )
+        )
+        targets = [image_id(i) for i in row["gt_img_ids"]]
+        if "target_img_id" in row and image_id(row["target_img_id"]) not in targets:
+            raise ValueError(f"Missing primary target in CIRCO ground truth for {qid}")
+        labels[qid] = dict(targets=targets, members=[])
+    queries.sort(key=lambda q: q["id"])
+    return queries, labels

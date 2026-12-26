@@ -9,7 +9,7 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, sleep
 from typing import Any
 
 import numpy as np
@@ -89,8 +89,8 @@ def _summarize_budget(
     else:
         total_actual = int(sum(float(t.get("actual_vlm_calls", 0)) for t in traces))
         total_cache_hits = int(sum(float(t.get("cache_hits", 0)) for t in traces))
-        latencies_all = [float(t.get("elapsed_s", 0.0)) for t in traces if "elapsed_s" in t]
-        gpu_time_s = round(float(sum(latencies_all)), 3)
+        measured = [t.get("gpu_time_s") for t in traces]
+        gpu_time_s = round(sum(measured), 6) if None not in measured else None
         exec_mode = str(traces[0].get("execution_mode", "live_gpu"))
 
     latencies = [float(t.get("elapsed_s", 0.0)) for t in traces if "elapsed_s" in t]
@@ -111,6 +111,7 @@ def _summarize_budget(
         "expanded_queries": exp_used,
         "m3_chose_k50": m3_k50,
         "gpu_time_s": gpu_time_s,
+        "query_elapsed_sum_s": round(sum(latencies), 4),
         "wall_s": round(float(extra_wall_s), 3),
     }
     if latencies and not is_replay:
@@ -123,7 +124,7 @@ def _summarize_budget(
 
 def run_replay(
     v61_cache_dir: Path | str,
-    data_dir: Path | str,
+    data_dir: Path | str | None,
     out_root: Path | str,
     *,
     config_path: Path | str | None = None,
@@ -133,16 +134,26 @@ def run_replay(
     verify_v61_anchor: bool = True,
 ) -> dict[str, Any]:
     """Run CPU-only V7 replay over a read-only V6.1 cache (`cache_v61`)."""
-    from zscir import data
+    from zscir.circo import parse_val
 
     base_cfg, config_hash, prompt_hash = resolve_config(config_path, policy_name="v61_k80")
     n_boot = int(bootstrap if bootstrap is not None else base_cfg.get("bootstrap", 10000))
     seed = int(base_cfg.get("seed", 17))
 
     cache = load_v61_cache(v61_cache_dir, strict=strict_cache)
-    ds = data.load_dataset("circo", Path(data_dir), "full", seed, strict=strict_cache)
-    queries = ds.queries
-    labels = ds.labels
+    annotation = Path(data_dir) / "annotations" / "val.json" if data_dir else None
+    if annotation is not None and not annotation.is_file():
+        raise FileNotFoundError(annotation)
+    rows = read(annotation) if annotation is not None else cache.get("val_rows")
+    if rows is None:
+        raise FileNotFoundError("Supply --data-dir with annotations/val.json or a ZIP containing circo/annotations/val.json")
+    queries, labels = parse_val(rows)
+    if strict_cache:
+        if set(labels) != set(cache["pools"]) or set(labels) != set(cache["stage3_map"]):
+            raise ValueError("CIRCO Val, Stage 2 and Stage 3 query IDs differ")
+        for qid, pool in cache["pools"].items():
+            if set(pool[:80]) != set(cache["stage3_map"][qid]["logits"]):
+                raise ValueError(f"Stage 3 must cover exactly the top 80 for query {qid}")
     qids = sorted(q["id"] for q in queries if q["id"] in cache["pools"])
     q_by_id = {q["id"]: q for q in queries}
 
@@ -407,6 +418,7 @@ def _run_stage3_policy_worker(
         hyp = stage1_map[qid]
         prev_logits = dict((existing_s3.get(qid) or {}).get("logits") or {})
         t_q = perf_counter()
+        gpu_before = getattr(vlm, "verify_gpu_seconds", None)
         actual_calls = 0
         cache_hits = 0
         batches = 0
@@ -527,6 +539,7 @@ def _run_stage3_policy_worker(
                 "cache_hits": cache_hits,
                 "batches": batches,
                 "elapsed_s": round(perf_counter() - t_q, 4),
+                "gpu_time_s": (vlm.verify_gpu_seconds - gpu_before) if gpu_before is not None else None,
                 "peak_vram_mb": peak_vram,
                 "status": "ok",
                 "rank_before": rank_before[:50],
@@ -559,6 +572,34 @@ def _run_stage3_policy_worker(
             raise
 
     return True, failures
+
+
+def _monitor_workers(procs, stage_name, shard_dir, cfg, checkpoint):
+    """One writer for all ranks. Count newly flushed lines, never consume live shards."""
+    prefix = "per_query" if stage_name == "stage3_policy" else stage_name
+    offsets = {}
+    remaining = dict(procs)
+    last = monotonic()
+    completed = 0
+    interval = float(cfg.get("zip_every_minutes", 25)) * 60
+    limit = int(cfg.get("zip_every_queries", 25))
+    while remaining:
+        for rank, proc in list(remaining.items()):
+            if proc.poll() is not None:
+                del remaining[rank]
+        if not remaining:
+            break
+        if checkpoint is not None:
+            for path in shard_dir.glob(f"{prefix}_rank*.jsonl"):
+                with path.open("rb") as stream:
+                    stream.seek(offsets.get(path, 0))
+                    completed += stream.read().count(b"\n")
+                    offsets[path] = stream.tell()
+            if (limit > 0 and completed >= limit) or (interval > 0 and monotonic() - last >= interval):
+                checkpoint()
+                last = monotonic()
+                completed = 0
+        sleep(1.0)
 
 
 def _dispatch_workers(
@@ -626,6 +667,13 @@ def _dispatch_workers(
             print(f"[vare_v7:{stage_name}] Worker {rank} -> GPU {gpu} ({len(chunk)} queries)", flush=True)
             procs.append((rank, subprocess.Popen(cmd, env=env)))
 
+        snapshot = None
+        if zip_dir is not None and checkpoint_zip_name is not None:
+            zipper = CheckpointZipper(zip_dir)
+            def snapshot():
+                zipper.pack_checkpoint_zip(run_dir, checkpoint_zip_name)
+
+        _monitor_workers(procs, stage_name, shard_dir, cfg, snapshot)
         for rank, proc in procs:
             code = proc.wait()
             if code == 3:
@@ -635,6 +683,15 @@ def _dispatch_workers(
                 failures.append({"query_id": f"worker_rank_{rank}", "stage": stage_name, "error": f"exit_code={code}"})
                 raise RuntimeError(f"[vare_v7:{stage_name}] Worker {rank} exited with code {code}")
     finally:
+        # Stop writers before merging, also on cancellation or a failed ZIP write.
+        for _, proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
         # Always merge completed shard records even on crash or time-budget stop.
         if stage_name == "stage1_hypotheses":
             merge_stage_shards(run_dir / "stage1_hypotheses.jsonl", shard_dir, "stage1_hypotheses")
@@ -1286,6 +1343,7 @@ def _worker_main(args: argparse.Namespace) -> None:
         if not ok:
             sys.exit(3)
     elif args.worker_stage == "stage3_policy":
+        vlm.verify_gpu_seconds = 0.0
         gallery_ids = read(run_dir / "index" / "gallery_ids.json")
         vectors = np.load(run_dir / "index" / "embeddings.npy", allow_pickle=False)
         hub_p = run_dir / "index" / "hubness.npy"
@@ -1351,7 +1409,7 @@ def main() -> None:
 
     p_rep = sub.add_parser("replay", help="CPU-only replay over read-only cache_v61")
     p_rep.add_argument("--v61-cache-dir", required=True)
-    p_rep.add_argument("--data-dir", required=True)
+    p_rep.add_argument("--data-dir", help="CIRCO root, optional when Val is bundled with the cache")
     p_rep.add_argument("--out-root", required=True)
     p_rep.add_argument("--config")
     p_rep.add_argument("--run-id", default="replay_v7")

@@ -174,6 +174,8 @@ def _load_v61_cache_dir(
 
     return {
         "cache_dir": source_label,
+        "val_rows": read(root.parent / "circo/annotations/val.json")
+        if (root.parent / "circo/annotations/val.json").is_file() else None,
         "pools": pools,
         "sr_maps": sr_maps,
         "stage1_map": stage1_map,
@@ -394,7 +396,13 @@ class CheckpointZipper:
                         continue
                     if not include_index and rel.parts and rel.parts[0] == "index" and p.suffix == ".npy":
                         continue
-                    zf.write(p, arcname=rel.as_posix())
+                    if rel.parts[0] == ".shards" and p.suffix == ".jsonl":
+                        # Snapshot a bounded prefix. An in-flight final line is retried on resume.
+                        with p.open("rb") as stream:
+                            buf = stream.read(os.fstat(stream.fileno()).st_size)
+                        zf.writestr(rel.as_posix(), buf[:buf.rfind(b"\n") + 1])
+                    else:
+                        zf.write(p, arcname=rel.as_posix())
                 if extra_dirs:
                     for prefix, extra_root in extra_dirs:
                         er = Path(extra_root)

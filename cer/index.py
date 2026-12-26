@@ -255,6 +255,13 @@ def resolve_or_build_index(
         ids_p, emb_p = found
         print(f"[cer:index] Reusing existing index: {emb_p}", flush=True)
         vectors = _load_aligned_index(ids_p, emb_p, gallery_ids)
+        # Workers reopen the local index, so publish the aligned pair before dispatch.
+        if ids_p.parent.resolve() != cache_dir.resolve() or read(ids_p) != gallery_ids:
+            local_ids = cache_dir / "gallery_ids.json"
+            local_ids.unlink(missing_ok=True)
+            with atomic(cache_dir / "embeddings.npy", binary=True) as stream:
+                np.save(stream, vectors, allow_pickle=False)
+            save(local_ids, gallery_ids)
         return gallery_ids, vectors
 
     if gpus is None:
