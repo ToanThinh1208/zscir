@@ -117,11 +117,12 @@ def parse_cer_initial(raw: str, instruction: str) -> dict:
     Malformed `roles` or `counterfactuals` never discard a valid `q_core` or `positives`.
     """
     instr = _clean_text(instruction)
+    fallback_text = instr or "similar image"
     empty_roles = {"edit": [], "keep": [], "remove": []}
     if not isinstance(raw, str) or not raw.strip():
         return {
-            "q_core": instr,
-            "positives": [instr] if instr else [],
+            "q_core": fallback_text,
+            "positives": [fallback_text],
             "roles": empty_roles,
             "counterfactuals": [],
             "fallback": True,
@@ -147,8 +148,8 @@ def parse_cer_initial(raw: str, instruction: str) -> dict:
                 "error": f"regex_q_core:{error}",
             }
         return {
-            "q_core": instr,
-            "positives": [instr] if instr else [],
+            "q_core": fallback_text,
+            "positives": [fallback_text],
             "roles": empty_roles,
             "counterfactuals": [],
             "fallback": True,
@@ -162,7 +163,7 @@ def parse_cer_initial(raw: str, instruction: str) -> dict:
         if raw_positives:
             q_core = raw_positives[0]
         else:
-            q_core = instr
+            q_core = fallback_text
             fallback = True
             error = error or "missing_q_core"
 

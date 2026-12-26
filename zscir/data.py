@@ -64,7 +64,9 @@ class InferenceDataset:
             qid, ref = q["id"], q["reference"]
             if set(q) != {"id", "reference", "instruction", "group"}:
                 raise ValueError(f"Unexpected inference field for {qid}")
-            if not isinstance(q["instruction"], str) or not q["instruction"].strip():
+            if not isinstance(q["instruction"], str):
+                raise ValueError(f"Empty instruction for {qid}")
+            if not q["instruction"].strip() and not (self.name == "cirr" and self.split == "test1"):
                 raise ValueError(f"Empty instruction for {qid}")
             pool = lookup[qid if self.name == "genecis" else q["group"]]
             if ref not in self.gallery or (self.name != "genecis" and ref not in pool):

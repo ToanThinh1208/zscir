@@ -130,7 +130,7 @@ class CirrTest1Tests(unittest.TestCase):
         self.assertEqual(dw.CIRR_SPLITS, ("train", "val", "test1"))
         self.assertEqual(
             dw.CIRR_COUNTS,
-            {"train": (28225, 16939), "val": (4181, 2297), "test1": (4148, 2316)},
+            {"train": (28225, 16939), "val": (4181, 2297), "test1": (4148, 2315)},
         )
         self.assertEqual(
             dw.FILES["cirr"],
@@ -418,6 +418,34 @@ class CirrTest1Tests(unittest.TestCase):
             cirr.export_cirr_test1(
                 ds_test, {"9001": rank_9001, "9002": rank_9002}, out_dir, strict=False, max_bytes=10
             )
+
+    def test_blank_caption_allowed_only_on_cirr_test1_and_schema_fallback_nonempty(self):
+        from cer.schema import parse_cer_initial
+
+        stage = self.root / "blank_cap"
+        _build_cirr_fixture(stage, val_queries=2, test_queries=2)
+        test_cap = stage / "captions" / "cap.rc2.test1.json"
+        t_rows = json.loads(test_cap.read_text(encoding="utf-8"))
+        t_rows[0]["caption"] = " "
+        save(test_cap, t_rows)
+
+        ds_test = cirr.read_split(stage, "test1", strict=False)
+        ds_test.check(strict=False)
+
+        val_cap = stage / "captions" / "cap.rc2.val.json"
+        v_rows = json.loads(val_cap.read_text(encoding="utf-8"))
+        v_rows[0]["caption"] = " "
+        save(val_cap, v_rows)
+        ds_val = cirr.read_split(stage, "val", strict=False)
+        with self.assertRaisesRegex(ValueError, "Empty instruction"):
+            ds_val.check(strict=False)
+
+        parsed_empty = parse_cer_initial("", " ")
+        self.assertTrue(parsed_empty["q_core"])
+        self.assertTrue(parsed_empty["positives"])
+        parsed_bad = parse_cer_initial("not json", " ")
+        self.assertTrue(parsed_bad["q_core"])
+        self.assertTrue(parsed_bad["positives"])
 
 
 if __name__ == "__main__":

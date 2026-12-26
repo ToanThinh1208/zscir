@@ -14,7 +14,7 @@ CIRR_SPLITS = ("train", "val", "test1")
 CIRR_COUNTS = {
     "train": (28225, 16939),
     "val": (4181, 2297),
-    "test1": (4148, 2316),
+    "test1": (4148, 2315),
 }
 TRAIN_SIZES = {"smoke": 10, "dev": 40, "pilot": 120}
 
