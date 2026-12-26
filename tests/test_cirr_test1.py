@@ -15,8 +15,9 @@ from PIL import Image
 
 from cer import scoring
 from tools import dataset_workflow as dw
-from zscir import cirr, data, metrics, proposal_pipeline
+from zscir import cirr, data, metrics
 from zscir.common import read, save
+from zscir.vare_v7 import evaluate as v7_evaluate
 
 
 def _png_bytes(color=(10, 20, 30), size=(8, 8)) -> bytes:
@@ -226,10 +227,8 @@ class CirrTest1Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disabled"):
             scoring.evaluate_cache("cirr", ds_test.queries, {}, stage, {})
 
-        ctx = proposal_pipeline.Context(stage, {"mode": "test1", "split": "test1"}, stage)
-        ctx.data = ds_test
-        with self.assertRaisesRegex(ValueError, "test1"):
-            proposal_pipeline.evaluate(ctx)
+        with self.assertRaisesRegex(ValueError, "unlabeled"):
+            v7_evaluate.score_labeled_predictions("cirr", ds_test.queries, None, {})
 
     def test_png_integrity_and_missing_test1_blocks_verified_json(self):
         stage = self.root / "integrity"

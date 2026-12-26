@@ -1,11 +1,72 @@
-"""Resilient parsers for CER-CIR VLM outputs. Pure CPU, reuses zscir.schema helpers."""
+"""Resilient parsers for CER-CIR VLM outputs. Pure CPU, self-contained."""
 
 from __future__ import annotations
 
 import json
 import re
 
-from zscir.schema import _load_json_object
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(value):
+    raise ValueError(f"Invalid JSON constant {value}")
+
+
+def _strip_fence(raw: str) -> str:
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", raw, re.I | re.S)
+    return fenced.group(1) if fenced else raw
+
+
+def _extract_balanced_json(text: str) -> str:
+    """Extract the outermost balanced {...} JSON object from surrounding prose."""
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("No JSON object found")
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    raise ValueError("Truncated JSON object")
+
+
+def _load_json_object(raw: str, *, strict_body: bool = True) -> dict:
+    if not isinstance(raw, str):
+        raise ValueError("Expected JSON text")
+    body = _strip_fence(raw)
+    try:
+        obj = json.loads(body, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+    except json.JSONDecodeError:
+        if strict_body:
+            raise
+        extracted = _extract_balanced_json(body)
+        obj = json.loads(extracted, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+    if not isinstance(obj, dict):
+        raise ValueError("Expected a JSON object")
+    return obj
 
 
 def _clean_text(value) -> str:

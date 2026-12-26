@@ -46,7 +46,7 @@ FILES = {
         for group in ("dress", "shirt", "toptee")
         for folder, prefix in (("captions", "cap"), ("image_splits", "split"))
     ],
-    "circo": ["annotations/val.json"],
+    "circo": ["annotations/val.json", "annotations/test.json"],
     "genecis": [
         f"genecis/{task}.json"
         for task in ("focus_attribute", "focus_object", "change_object", "change_attribute")
