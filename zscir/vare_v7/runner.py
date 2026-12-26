@@ -24,6 +24,7 @@ from .cache import (
     build_manifest,
     build_run_dir,
     load_jsonl_by_id,
+    load_stage2_full_orders_npz,
     load_stage2_pools_npz,
     load_v61_cache,
     merge_stage_shards,
@@ -69,32 +70,53 @@ def _find_first_rank_mismatch(
     return None
 
 
-def _summarize_budget(traces: list[dict[str, Any]], *, extra_wall_s: float = 0.0) -> dict[str, Any]:
+def _summarize_budget(
+    traces: list[dict[str, Any]],
+    *,
+    extra_wall_s: float = 0.0,
+    is_replay: bool = False,
+) -> dict[str, Any]:
     if not traces:
         return {}
     n = len(traces)
     verifs = [float(t.get("logical_verifications", 0)) for t in traces]
-    actuals = [float(t.get("actual_vlm_calls", t.get("logical_verifications", 0))) for t in traces]
+    total_logical = int(sum(verifs))
+    if is_replay:
+        total_actual = 0
+        total_cache_hits = total_logical
+        gpu_time_s = 0.0
+        exec_mode = "replay_cpu"
+    else:
+        total_actual = int(sum(float(t.get("actual_vlm_calls", 0)) for t in traces))
+        total_cache_hits = int(sum(float(t.get("cache_hits", 0)) for t in traces))
+        latencies_all = [float(t.get("elapsed_s", 0.0)) for t in traces if "elapsed_s" in t]
+        gpu_time_s = round(float(sum(latencies_all)), 3)
+        exec_mode = str(traces[0].get("execution_mode", "live_gpu"))
+
     latencies = [float(t.get("elapsed_s", 0.0)) for t in traces if "elapsed_s" in t]
     exp_used = sum(1 for t in traces if int(t.get("expansion_count", 0)) > 0)
     stopped_k50 = sum(1 for t in traces if int(t.get("k_used", 0)) == 50)
     m3_k50 = sum(1 for t in traces if t.get("anchor_source") == "k50" and t.get("m3_info") is not None)
     vram_vals = [float(t["peak_vram_mb"]) for t in traces if t.get("peak_vram_mb") is not None]
     out: dict[str, Any] = {
+        "execution_mode": exec_mode,
         "n": n,
-        "total_logical_verifs": int(sum(verifs)),
-        "mean_logical_verifs": round(float(np.mean(verifs)), 4),
-        "total_actual_vlm_calls": int(sum(actuals)),
-        "mean_actual_vlm_calls": round(float(np.mean(actuals)), 4),
+        "total_logical_verifs": total_logical,
+        "mean_logical_verifs": round(total_logical / n, 4),
+        "total_actual_vlm_calls": total_actual,
+        "mean_actual_vlm_calls": round(total_actual / n, 4),
+        "total_cache_hits": total_cache_hits,
+        "mean_cache_hits": round(total_cache_hits / n, 4),
         "stopped_k50": stopped_k50,
         "expanded_queries": exp_used,
         "m3_chose_k50": m3_k50,
+        "gpu_time_s": gpu_time_s,
         "wall_s": round(float(extra_wall_s), 3),
     }
-    if latencies:
+    if latencies and not is_replay:
         out["latency_p50_s"] = round(float(np.percentile(latencies, 50)), 4)
         out["latency_p95_s"] = round(float(np.percentile(latencies, 95)), 4)
-    if vram_vals:
+    if vram_vals and not is_replay:
         out["peak_vram_mb"] = round(max(vram_vals), 2)
     return out
 
@@ -189,7 +211,7 @@ def run_replay(
             p_traces.append(tr)
         rankings_by_method[pname] = p_ranks
         traces_by_method[pname] = p_traces
-        budgets_by_method[pname] = _summarize_budget(p_traces)
+        budgets_by_method[pname] = _summarize_budget(p_traces, is_replay=True)
 
     scored = score_labeled_predictions(
         "circo",
@@ -483,10 +505,12 @@ def _run_stage3_policy_worker(
                 rank_after = list(rank_before)
 
             logical_verifications = len(visible_base) + expansion_count
+            keep_n = max(50, k_chosen + len(new_unique_ids))
             pq_rec = {
                 "id": qid,
                 "reference_id": str(q["reference"]),
                 "group": str(q.get("group", ds.name)),
+                "execution_mode": "live_gpu",
                 "k_used": k_chosen,
                 "k_base_scored": len(visible_base),
                 "strong": int(exp_dec["strong"]),
@@ -506,11 +530,11 @@ def _run_stage3_policy_worker(
                 "peak_vram_mb": peak_vram,
                 "status": "ok",
                 "rank_before": rank_before[:50],
-                "rank_after": rank_after[:50],
+                "rank_after": rank_after[:keep_n],
             }
-            # Store full ranking reference for CIRR subset filtering if needed.
+            # Store full ranking tail for CIRR subset filtering if needed.
             if ds.name == "cirr":
-                pq_rec["full_ranking_tail"] = [c for c in rank_after[50:]]
+                pq_rec["full_ranking_tail"] = [c for c in rank_after[keep_n:]]
             append_jsonl_atomic_line(pq_out, pq_rec)
             done_since_zip += 1
 
@@ -664,6 +688,8 @@ def run_live_pipeline(
     if zip_every_queries is not None:
         cfg["zip_every_queries"] = int(zip_every_queries)
 
+    if mode == "test1" and dataset != "cirr":
+        raise ValueError("mode='test1' is only supported for dataset='cirr'")
     if ds_override is not None:
         ds = ds_override
     elif is_circo_test:
@@ -914,28 +940,36 @@ def _reconstruct_rankings(
     pq_map: dict[str, dict[str, Any]],
     pools: dict[str, list[str]],
     *,
+    full_orders: dict[str, list[str]] | None = None,
     dataset_name: str,
     gallery_ids: list[str] | None = None,
 ) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for qid, rec in pq_map.items():
-        top = list(rec.get("rank_after") or [])
-        seen = set(top)
-        tail = list(rec.get("full_ranking_tail") or [])
-        for cid in tail:
-            if cid not in seen:
-                top.append(cid)
-                seen.add(cid)
-        for cid in pools.get(qid, []):
-            if cid != rec.get("reference_id") and cid not in seen:
-                top.append(cid)
-                seen.add(cid)
+        ref_id = rec.get("reference_id")
+        top: list[str] = []
+        seen: set[str] = set()
+
+        def _append_seq(seq) -> None:
+            for cid in seq:
+                s = str(cid)
+                if s == ref_id or s in seen:
+                    continue
+                seen.add(s)
+                top.append(s)
+
+        _append_seq(rec.get("rank_after") or [])
+        _append_seq(rec.get("full_ranking_tail") or [])
+        _append_seq(pools.get(qid, []))
+        if full_orders is not None:
+            _append_seq(full_orders.get(qid, []))
         # Ensure CIRCO test export always has at least 50 unique valid COCO IDs even on compact pools.
         if dataset_name == "circo" and gallery_ids is not None and len(top) < 50:
             for cid in gallery_ids:
-                if cid != rec.get("reference_id") and cid not in seen:
-                    top.append(cid)
-                    seen.add(cid)
+                s = str(cid)
+                if s != ref_id and s not in seen:
+                    seen.add(s)
+                    top.append(s)
                     if len(top) >= 50:
                         break
         out[qid] = top
@@ -956,6 +990,8 @@ def run_autotest(
     max_run_minutes: float | None = None,
     gpus: list[int] | None = None,
     overrides: dict[str, Any] | None = None,
+    run_test: bool = False,
+    strict_export: bool | None = None,
     # Optional dependency injection for fast CPU end-to-end tests:
     ds_override: Any = None,
     test_ds_override: Any = None,
@@ -963,15 +999,18 @@ def run_autotest(
     encode_texts_override: Any = None,
     gallery_override: tuple[list[str], np.ndarray] | None = None,
 ) -> dict[str, Any]:
-    """Final-cell auto-test orchestrator for BOTH `smoke` and `full` modes.
+    """Final-cell evaluator & optional test runner for `smoke`, `full`, and `cirr test1`.
 
     - Never fabricates metrics if the main run stopped early (`PARTIAL_TIME_BUDGET`).
-    - On `circo`: scores Val, then automatically runs CIRCO Test (10q in `smoke`, 800q in `full`)
-      reusing the Val COCO index, and exports `circo_test_predictions.json` + `.zip`.
-    - On `fashioniq` / `genecis`: evaluates all groups + macro average + paired cluster bootstrap.
+    - Uses `full_<qid>` from `stage2_pools.npz` so CIRR `subset@1/2/3` and `test1` keep full rankings.
+    - Only runs hidden Test (`CIRCO test.json` / `CIRR test1` after Val) when `run_test=True`.
+    - When `dataset='cirr'` and `mode='test1'`, exports `cirr_test1_recall.json` + `cirr_test1_recall_subset.json`.
     - Packs and verifies `<dataset>_<mode>_<policy>_final_bundle.zip` in `checkpoints_zip/`.
     """
     from zscir import data
+
+    if mode == "test1" and dataset != "cirr":
+        raise ValueError("mode='test1' is only supported for dataset='cirr'")
 
     cfg, _config_hash, _prompt_hash = resolve_config(config_path, policy_name=policy, overrides=overrides)
     if ds_override is not None:
@@ -999,15 +1038,21 @@ def run_autotest(
             "message": "Main run incomplete (e.g. Kaggle 12h soft-stop). Resume from checkpoint ZIP before autotest.",
         }
 
+    s2_npz_path = main_run_dir / "stage2_pools.npz"
     pq_map = load_jsonl_by_id(main_run_dir / "per_query.jsonl")
-    pools, _ = load_stage2_pools_npz(main_run_dir / "stage2_pools.npz")
-    main_rankings = _reconstruct_rankings(pq_map, pools, dataset_name=dataset)
+    pools, _ = load_stage2_pools_npz(s2_npz_path)
+    full_orders = load_stage2_full_orders_npz(s2_npz_path)
+    main_rankings = _reconstruct_rankings(pq_map, pools, full_orders=full_orders, dataset_name=dataset)
     main_traces = [pq_map[q["id"]] for q in ds.queries if q["id"] in pq_map]
-    main_budget = {policy: _summarize_budget(main_traces, extra_wall_s=float(main_manifest.get("wall_s", 0.0)))}
+    main_budget = {
+        policy: _summarize_budget(main_traces, extra_wall_s=float(main_manifest.get("wall_s", 0.0)), is_replay=False)
+    }
 
     eval_result: dict[str, Any] | None = None
     extra_dirs: list[tuple[str, Path]] = []
     circo_test_summary: dict[str, Any] | None = None
+    cirr_test1_summary: dict[str, Any] | None = None
+    eff_strict = (mode in ("full", "test1")) if strict_export is None else bool(strict_export)
 
     if hasattr(ds, "labels") and ds.labels:
         eval_result = score_labeled_predictions(
@@ -1031,11 +1076,23 @@ def run_autotest(
     elif dataset == "cirr" and ds.split == "test1":
         from zscir.cirr import export_cirr_test1
 
-        export_cirr_test1(ds, main_rankings, main_run_dir / "predictions", strict=(mode == "full"))
-        write_evaluation_bundle(main_run_dir, budget_rows=list(main_budget.values()), failure_rows=[])
+        recall_p, subset_p = export_cirr_test1(
+            ds, main_rankings, main_run_dir / "predictions", strict=eff_strict
+        )
+        write_evaluation_bundle(
+            main_run_dir,
+            budget_rows=[{"dataset": "cirr_test1", "method": policy, **main_budget[policy]}],
+            failure_rows=[],
+        )
+        cirr_test1_summary = {
+            "status": "complete",
+            "run_dir": str(main_run_dir),
+            "query_count": len(ds.queries),
+            "exported": {"recall": str(recall_p), "recall_subset": str(subset_p)},
+        }
 
-    # Auto-run CIRCO Test (10q in smoke, 800q in full) reusing the Val COCO index.
-    if dataset == "circo":
+    # Only run hidden Test splits when explicitly requested (`run_test=True` / `--run-test`).
+    if dataset == "circo" and run_test:
         reuse_indexes = list(prev_index_dirs or [])
         val_idx_dir = main_run_dir / "index"
         if (val_idx_dir / "embeddings.npy").is_file() and (val_idx_dir / "gallery_ids.json").is_file():
@@ -1081,11 +1138,14 @@ def run_autotest(
                 "message": "Val completed & scored; CIRCO test stopped early for resume via checkpoint ZIP.",
             }
 
+        test_s2_path = test_run_dir / "stage2_pools.npz"
         test_pq = load_jsonl_by_id(test_run_dir / "per_query.jsonl")
-        test_pools, _ = load_stage2_pools_npz(test_run_dir / "stage2_pools.npz")
+        test_pools, _ = load_stage2_pools_npz(test_s2_path)
+        test_full = load_stage2_full_orders_npz(test_s2_path)
         test_rankings = _reconstruct_rankings(
             test_pq,
             test_pools,
+            full_orders=test_full,
             dataset_name="circo",
             gallery_ids=sorted(test_ds.gallery.keys()),
         )
@@ -1093,11 +1153,18 @@ def run_autotest(
             test_ds,
             test_rankings,
             test_run_dir / "predictions",
-            strict=(mode == "full"),
+            strict=(mode == "full") if strict_export is None else bool(strict_export),
             make_zip=True,
         )
-        test_budget = _summarize_budget([test_pq[q["id"]] for q in test_ds.queries if q["id"] in test_pq])
-        write_evaluation_bundle(test_run_dir, budget_rows=[{"dataset": "circo_test", "method": policy, **test_budget}], failure_rows=[])
+        test_budget = _summarize_budget(
+            [test_pq[q["id"]] for q in test_ds.queries if q["id"] in test_pq],
+            is_replay=False,
+        )
+        write_evaluation_bundle(
+            test_run_dir,
+            budget_rows=[{"dataset": "circo_test", "method": policy, **test_budget}],
+            failure_rows=[],
+        )
         extra_dirs.append(("circo_test", test_run_dir))
         circo_test_summary = {
             "status": "complete",
@@ -1106,8 +1173,68 @@ def run_autotest(
             "exported": {k: str(v) for k, v in exported.items()},
             "checkpoint_zip": test_live["checkpoint_zip"],
         }
+    elif dataset == "cirr" and ds.split == "val" and run_test:
+        from zscir.cirr import export_cirr_test1
 
-    final_zip_name = f"{dataset}_{mode}_{policy}_final_bundle.zip"
+        test_live = run_live_pipeline(
+            "cirr",
+            "test1",
+            data_dir,
+            out_root,
+            policy=policy,
+            run_id=run_id,
+            config_path=config_path,
+            prev_checkpoint_zip=prev_test_checkpoint_zip,
+            prev_index_dirs=prev_index_dirs,
+            max_run_minutes=max_run_minutes,
+            gpus=gpus,
+            overrides=overrides,
+            ds_override=test_ds_override,
+            vlm_override=vlm_override,
+            encode_texts_override=encode_texts_override,
+            gallery_override=gallery_override,
+        )
+        test_run_dir = Path(test_live["run_dir"])
+        if test_live["status"] != "complete":
+            return {
+                "status": test_live["status"],
+                "main_run_dir": str(main_run_dir),
+                "cirr_test1": test_live,
+                "message": "CIRR Val completed & scored; test1 stopped early for resume via checkpoint ZIP.",
+            }
+        test_ds = test_ds_override if test_ds_override is not None else data.load_dataset("cirr", Path(data_dir), "test1", int(cfg.get("seed", 17)))
+        test_s2_path = test_run_dir / "stage2_pools.npz"
+        test_pq = load_jsonl_by_id(test_run_dir / "per_query.jsonl")
+        test_pools, _ = load_stage2_pools_npz(test_s2_path)
+        test_full = load_stage2_full_orders_npz(test_s2_path)
+        test_rankings = _reconstruct_rankings(
+            test_pq,
+            test_pools,
+            full_orders=test_full,
+            dataset_name="cirr",
+        )
+        recall_p, subset_p = export_cirr_test1(
+            test_ds, test_rankings, test_run_dir / "predictions", strict=eff_strict
+        )
+        test_budget = _summarize_budget(
+            [test_pq[q["id"]] for q in test_ds.queries if q["id"] in test_pq],
+            is_replay=False,
+        )
+        write_evaluation_bundle(
+            test_run_dir,
+            budget_rows=[{"dataset": "cirr_test1", "method": policy, **test_budget}],
+            failure_rows=[],
+        )
+        extra_dirs.append(("cirr_test1", test_run_dir))
+        cirr_test1_summary = {
+            "status": "complete",
+            "run_dir": str(test_run_dir),
+            "query_count": len(test_ds.queries),
+            "exported": {"recall": str(recall_p), "recall_subset": str(subset_p)},
+            "checkpoint_zip": test_live["checkpoint_zip"],
+        }
+
+    final_zip_name = f"{dataset}_{ds.split}_{policy}_final_bundle.zip" if ds.split == "test1" else f"{dataset}_{mode}_{policy}_final_bundle.zip"
     final_zip = zipper.pack_checkpoint_zip(main_run_dir, final_zip_name, extra_dirs=extra_dirs)
     return {
         "status": "complete",
@@ -1118,6 +1245,7 @@ def run_autotest(
         "final_bundle_zip": str(final_zip),
         "metrics_rows": eval_result["metrics_rows"] if eval_result else [],
         "circo_test": circo_test_summary,
+        "cirr_test1": cirr_test1_summary,
     }
 
 
@@ -1127,6 +1255,8 @@ def _worker_main(args: argparse.Namespace) -> None:
     from zscir import data
 
     cfg = read(args.cfg_file)
+    if args.mode == "test1" and args.dataset != "cirr":
+        raise ValueError("mode='test1' is only supported for dataset='cirr'")
     if args.circo_test:
         ds = load_circo_test_split(
             args.data_dir,
@@ -1230,7 +1360,7 @@ def main() -> None:
 
     def _add_common_live(p: argparse.ArgumentParser) -> None:
         p.add_argument("--dataset", default="circo", choices=("circo", "cirr", "fashioniq", "genecis"))
-        p.add_argument("--mode", default="smoke", choices=("smoke", "full"))
+        p.add_argument("--mode", default="smoke", choices=("smoke", "full", "test1"))
         p.add_argument("--policy", default="v61_k80", choices=POLICY_NAMES)
         p.add_argument("--data-dir", required=True)
         p.add_argument("--out-root", required=True)
@@ -1258,6 +1388,7 @@ def main() -> None:
     p_auto = sub.add_parser("autotest", help="Final-cell auto-test, evaluation, export, and final bundle ZIP")
     _add_common_live(p_auto)
     p_auto.add_argument("--prev-test-checkpoint-zip")
+    p_auto.add_argument("--run-test", action="store_true", help="Also run hidden Test split (CIRCO test.json / CIRR test1) after Val")
 
     p_w = sub.add_parser("_worker", help=argparse.SUPPRESS)
     p_w.add_argument("--worker-stage", required=True)
@@ -1331,6 +1462,7 @@ def main() -> None:
             max_run_minutes=args.max_run_minutes,
             gpus=gpus,
             overrides=overrides,
+            run_test=bool(args.run_test),
         )
         print(json.dumps(res, indent=2), flush=True)
 

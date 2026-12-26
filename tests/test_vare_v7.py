@@ -496,7 +496,27 @@ class CircoTestAndBenchmarksTests(unittest.TestCase):
             )
             self.assertEqual(live_res["status"], "complete")
 
-            # Final-cell auto-test automatically scores Val AND runs CIRCO Test + packs final bundle ZIP.
+            # With run_test=False (default), CIRCO Test MUST be skipped (0 extra VLM calls).
+            calls_before = len(mock_vlm.yesno_calls)
+            auto_no_test = runner.run_autotest(
+                "circo",
+                "smoke",
+                root / "data",
+                out_root,
+                policy="m2_margin",
+                run_id="e2e",
+                run_test=False,
+                ds_override=val_ds,
+                test_ds_override=test_ds,
+                vlm_override=mock_vlm,
+                encode_texts_override=_fake_encode,
+                gallery_override=(gids, vecs),
+            )
+            self.assertEqual(auto_no_test["status"], "complete")
+            self.assertIsNone(auto_no_test["circo_test"])
+            self.assertEqual(len(mock_vlm.yesno_calls), calls_before)
+
+            # With run_test=True, auto-test scores Val AND runs CIRCO Test + packs final bundle ZIP.
             auto_res = runner.run_autotest(
                 "circo",
                 "smoke",
@@ -504,6 +524,8 @@ class CircoTestAndBenchmarksTests(unittest.TestCase):
                 out_root,
                 policy="m2_margin",
                 run_id="e2e",
+                run_test=True,
+                strict_export=False,
                 ds_override=val_ds,
                 test_ds_override=test_ds,
                 vlm_override=mock_vlm,
@@ -533,8 +555,195 @@ class CircoTestAndBenchmarksTests(unittest.TestCase):
             for cell_src in code_cells:
                 compile(cell_src, str(nb_path), "exec")
             if nb_name == "VARE_V7_Live.ipynb":
+                self.assertIn("RUN_TEST = False", all_code)
+                self.assertIn("test1", all_code)
                 self.assertIn("autotest", code_cells[-1])
                 self.assertIn("checkpoints_zip", code_cells[-1])
+
+
+class ReviewFixRegressionTests(unittest.TestCase):
+    def test_cirr_full_ranking_preserves_all_300_candidates_and_subset_members(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gids = [f"cirr-{i:03d}" for i in range(300)]
+            gallery = _make_image_gallery(root / "imgs", gids)
+            rng = np.random.default_rng(123)
+            vecs = _unit_mat(rng.standard_normal((300, 8)))
+
+            ref = gids[0]
+            # Place 3 of 5 non-reference group members at the tail (outside Top-200)
+            queries = [{"id": "42", "reference": ref, "instruction": "change color", "group": "cirr"}]
+            members_init = [ref, gids[1], gids[2], gids[250], gids[260], gids[270]]
+            test_ds = InferenceDataset(
+                "cirr", "test1", queries, gallery, {"cirr": sorted(gallery)}, {"42": members_init}
+            )
+            out_root = root / "out"
+            live = runner.run_live_pipeline(
+                "cirr",
+                "test1",
+                root,
+                out_root,
+                policy="v61_k80",
+                run_id="t1",
+                ds_override=test_ds,
+                vlm_override=_MockVLM(),
+                encode_texts_override=_fake_encode,
+                gallery_override=(sorted(gallery), vecs),
+            )
+            self.assertEqual(live["status"], "complete")
+            run_dir = Path(live["run_dir"])
+            s2_npz = run_dir / "stage2_pools.npz"
+            pools, _ = cache.load_stage2_pools_npz(s2_npz)
+            full_orders = cache.load_stage2_full_orders_npz(s2_npz)
+            self.assertEqual(len(pools["42"]), 200)
+            self.assertEqual(len(full_orders["42"]), 299)
+            self.assertNotIn(ref, full_orders["42"])
+
+            # Verify autotest reconstructs all 299 candidates (so all 5 non-ref subset members survive)
+            pq_map = cache.load_jsonl_by_id(run_dir / "per_query.jsonl")
+            reconstructed = runner._reconstruct_rankings(
+                pq_map, pools, full_orders=full_orders, dataset_name="cirr"
+            )
+            self.assertEqual(len(reconstructed["42"]), 299)
+            self.assertEqual(len(set(reconstructed["42"])), 299)
+            self.assertNotIn(ref, reconstructed["42"])
+
+            auto = runner.run_autotest(
+                "cirr",
+                "test1",
+                root,
+                out_root,
+                policy="v61_k80",
+                run_id="t1",
+                strict_export=False,
+                ds_override=test_ds,
+                vlm_override=_MockVLM(),
+                encode_texts_override=_fake_encode,
+                gallery_override=(sorted(gallery), vecs),
+            )
+            self.assertEqual(auto["status"], "complete")
+            self.assertIsNotNone(auto["cirr_test1"])
+            self.assertFalse((run_dir / "metrics.csv").exists())
+            recall_p = Path(auto["cirr_test1"]["exported"]["recall"])
+            subset_p = Path(auto["cirr_test1"]["exported"]["recall_subset"])
+            self.assertTrue(recall_p.is_file() and subset_p.is_file())
+            subset_data = json.loads(subset_p.read_text(encoding="utf-8"))
+            self.assertEqual(len(subset_data["42"]), 3)
+            # Budget reports live_gpu actual calls (> 0)
+            budget_text = (run_dir / "budget.csv").read_text(encoding="utf-8")
+            self.assertIn("live_gpu", budget_text)
+
+    def test_cirr_test1_mode_rejected_for_non_cirr_datasets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "test1"):
+                runner.run_live_pipeline("circo", "test1", tmp, tmp)
+            with self.assertRaisesRegex(ValueError, "test1"):
+                runner.run_autotest("fashioniq", "test1", tmp, tmp)
+
+    def test_replay_from_nested_zip_10_policies_and_budget_accounting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Build minimal synthetic CIRCO Val dataset (2 queries, 90 gallery images)
+            data_dir = root / "circo_data"
+            ann_dir = data_dir / "annotations"
+            img_dir = data_dir / "unlabeled2017"
+            ann_dir.mkdir(parents=True)
+            img_dir.mkdir(parents=True)
+            coco_imgs = []
+            for i in range(90):
+                fname = f"{i:012d}.jpg"
+                Image.new("RGB", (16, 16), (i, 0, 0)).save(img_dir / fname)
+                coco_imgs.append({"id": i, "file_name": fname})
+            save(ann_dir / "image_info_unlabeled2017.json", {"images": coco_imgs})
+            val_rows = [
+                {
+                    "id": 0,
+                    "reference_img_id": 0,
+                    "target_img_id": 2,
+                    "gt_img_ids": [2, 3],
+                    "relative_caption": "make it red",
+                },
+                {
+                    "id": 1,
+                    "reference_img_id": 1,
+                    "target_img_id": 4,
+                    "gt_img_ids": [4, 5],
+                    "relative_caption": "make it blue",
+                },
+            ]
+            save(ann_dir / "val.json", val_rows)
+
+            cdir = root / "cache_v61"
+            cdir.mkdir()
+            p0 = [str(i) for i in range(1, 86)]
+            p1 = [str(i) for i in range(2, 87)]
+            np.savez_compressed(
+                cdir / "stage2_pools.npz",
+                qids=np.asarray(["0", "1"]),
+                ids_0=np.asarray(p0),
+                sr_0=np.linspace(1.0, 0.1, len(p0), dtype=np.float32),
+                ids_1=np.asarray(p1),
+                sr_1=np.linspace(1.0, 0.1, len(p1), dtype=np.float32),
+            )
+            s3_0 = {str(i): (2.5 if i <= 7 else -0.5) for i in range(1, 81)}
+            s3_1 = {str(i): (0.8 if i <= 6 else -0.8) for i in range(2, 82)}
+            (cdir / "stage3_global_logits.jsonl").write_text(
+                json.dumps({"id": "0", "logits": s3_0}) + "\n" + json.dumps({"id": "1", "logits": s3_1}) + "\n",
+                encoding="utf-8",
+            )
+            l2_0 = {"id": "0", "anchors": ["2"], "logits": {"88": 2.6, "89": -1.0}}
+            l2_1 = {"id": "1", "anchors": ["3"], "logits": {"87": 1.9, "88": 0.2}}
+            (cdir / "lever2_expansion_logits_k50.jsonl").write_text(
+                json.dumps(l2_0) + "\n" + json.dumps(l2_1) + "\n", encoding="utf-8"
+            )
+            (cdir / "lever2_expansion_logits.jsonl").write_text(
+                json.dumps(l2_0) + "\n" + json.dumps(l2_1) + "\n", encoding="utf-8"
+            )
+
+            # Pack cache_v61 inside a nested directory inside a ZIP archive.
+            cache_zip = root / "old_v61_cache.zip"
+            with zipfile.ZipFile(cache_zip, "w") as zf:
+                for p in sorted(cdir.iterdir()):
+                    zf.write(p, arcname=f"nested/cache_v61/{p.name}")
+            zip_bytes_before = cache_zip.read_bytes()
+
+            rep_dir = runner.run_replay(
+                cdir, data_dir, root / "out_dir", strict_cache=False, verify_v61_anchor=False, bootstrap=20
+            )
+            rep_zip = runner.run_replay(
+                cache_zip, data_dir, root / "out_zip", strict_cache=False, verify_v61_anchor=False, bootstrap=20
+            )
+            self.assertEqual(cache_zip.read_bytes(), zip_bytes_before)
+            self.assertEqual(rep_dir["metrics_rows"], rep_zip["metrics_rows"])
+
+            methods = {r["method"] for r in rep_zip["metrics_rows"]}
+            self.assertEqual(len(methods), 10)
+            self.assertIn("m1_m3", methods)
+            self.assertIn("m2_m3", methods)
+
+            # Verify replay budget accounting reports 0 actual VLM calls and full cache hits!
+            for brow in rep_zip["budget_rows"]:
+                self.assertEqual(brow["execution_mode"], "replay_cpu")
+                self.assertEqual(brow["total_actual_vlm_calls"], 0)
+                self.assertEqual(brow["total_cache_hits"], brow["total_logical_verifs"])
+                self.assertGreater(brow["total_logical_verifs"], 0)
+                self.assertEqual(brow["gpu_time_s"], 0.0)
+
+            # Verify compare_live_vs_replay helper on matching records.
+            pq_zip = Path(rep_zip["run_dir"]) / "per_query.jsonl"
+            pq_live = root / "mock_live_pq.jsonl"
+            rows = []
+            for line in pq_zip.read_text(encoding="utf-8").splitlines():
+                rec = json.loads(line)
+                if rec["policy"] == "m1_m2":
+                    rec["rank_after"] = rec["top5_after"]
+                    rows.append(json.dumps(rec))
+            pq_live.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            cmp_res = evaluate.compare_live_vs_replay(pq_live, pq_zip, policy_name="m1_m2", top_n=5)
+            self.assertEqual(cmp_res["compared"], 2)
+            self.assertEqual(cmp_res["k_used_match"], 2)
+            self.assertEqual(cmp_res["rank_match"], 2)
+            self.assertIsNone(cmp_res["first_mismatch"])
 
 
 if __name__ == "__main__":

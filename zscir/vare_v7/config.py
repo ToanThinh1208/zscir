@@ -72,6 +72,8 @@ POLICY_NAMES: tuple[str, ...] = (
     "m2_full",
     "m1_m2",
     "m3",
+    "m1_m3",
+    "m2_m3",
     "m1_m2_m3",
 )
 

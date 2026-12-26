@@ -435,3 +435,68 @@ def write_evaluation_bundle(
         table(p, failure_rows) if failure_rows else table(p, [], columns=["query_id", "stage", "error"])
         written["failures"] = p
     return written
+
+
+def compare_live_vs_replay(
+    live_pq_path: Path | str,
+    replay_pq_path: Path | str,
+    *,
+    policy_name: str | None = None,
+    top_n: int = 50,
+) -> dict[str, Any]:
+    """Compare live GPU `per_query.jsonl` against CPU replay `per_query.jsonl` for parity checking."""
+    from .cache import load_jsonl_by_id
+
+    live_map = load_jsonl_by_id(live_pq_path)
+    replay_map: dict[str, dict[str, Any]] = {}
+    with Path(replay_pq_path).open(encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if policy_name is not None and rec.get("policy") != policy_name:
+                continue
+            replay_map[str(rec["id"])] = rec
+
+    common_qids = sorted(set(live_map) & set(replay_map))
+    k_match = 0
+    branch_match = 0
+    exp_match = 0
+    rank_match = 0
+    first_mismatch: dict[str, Any] | None = None
+
+    for qid in common_qids:
+        lv = live_map[qid]
+        rp = replay_map[qid]
+        ok_k = int(lv.get("k_used", -1)) == int(rp.get("k_used", -2))
+        ok_b = str(lv.get("branch_reason", "")) == str(rp.get("branch_reason", ""))
+        ok_e = int(lv.get("expansion_count", -1)) == int(rp.get("expansion_count", -2))
+        lv_ranks = list(lv.get("rank_after") or [])
+        rp_ranks = list(rp.get("rank_after") or rp.get("top5_after") or [])
+        cmp_len = min(int(top_n), len(lv_ranks), len(rp_ranks))
+        ok_r = cmp_len > 0 and lv_ranks[:cmp_len] == rp_ranks[:cmp_len]
+
+        k_match += int(ok_k)
+        branch_match += int(ok_b)
+        exp_match += int(ok_e)
+        rank_match += int(ok_r)
+        if first_mismatch is None and not (ok_k and ok_b and ok_e and ok_r):
+            first_mismatch = {
+                "query_id": qid,
+                "k_used": (lv.get("k_used"), rp.get("k_used")),
+                "branch_reason": (lv.get("branch_reason"), rp.get("branch_reason")),
+                "expansion_count": (lv.get("expansion_count"), rp.get("expansion_count")),
+                "rank_match": ok_r,
+            }
+
+    return {
+        "compared": len(common_qids),
+        "missing_in_live": len(set(replay_map) - set(live_map)),
+        "missing_in_replay": len(set(live_map) - set(replay_map)),
+        "k_used_match": k_match,
+        "branch_match": branch_match,
+        "expansion_count_match": exp_match,
+        "rank_match": rank_match,
+        "first_mismatch": first_mismatch,
+    }

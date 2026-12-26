@@ -298,7 +298,7 @@ def resolve_or_build_index(
                 "--dataset",
                 ds.name,
                 "--mode",
-                ds.split if ds.name == "cirr" and ds.split in ("dev", "pilot") else ("smoke" if ds.split == "smoke" else "full"),
+                ds.split if ds.name == "cirr" and ds.split in ("dev", "pilot", "test1") else ("smoke" if ds.split == "smoke" else "full"),
                 "--seed",
                 str(cfg.get("seed", 17)),
                 "--cfg-file",

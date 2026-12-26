@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,18 +88,56 @@ def load_stage2_pools_npz(path: Path | str) -> tuple[dict[str, list[str]], dict[
         data.close()
 
 
-def load_v61_cache(
-    cache_dir: Path | str,
-    *,
-    expected_queries: int = 220,
-    expected_s3_scores: int = 17600,
-    strict: bool = True,
-) -> dict[str, Any]:
-    """Read-only loader for V6.1 cache directory (`stage2_pools.npz` + JSONL logits)."""
-    root = Path(cache_dir)
-    if not root.is_dir():
-        raise FileNotFoundError(f"V6.1 cache directory not found: {root}")
+def load_stage2_full_orders_npz(path: Path | str) -> dict[str, list[str]]:
+    """Read-only loader for full reference-free Stage 2 orders (`full_<qid>`, falling back to `ids_<qid>`)."""
+    data = np.load(Path(path), allow_pickle=False)
+    try:
+        qids = [str(x) for x in data["qids"].tolist()]
+        if len(set(qids)) != len(qids):
+            raise ValueError(f"Duplicate query IDs in {path}")
+        orders: dict[str, list[str]] = {}
+        files = set(data.files)
+        for qid in qids:
+            full_key = f"full_{qid}"
+            if full_key in files:
+                orders[qid] = [str(x) for x in data[full_key].tolist()]
+            else:
+                orders[qid] = [str(x) for x in data[f"ids_{qid}"].tolist()]
+        return orders
+    finally:
+        data.close()
 
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, mode="r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise zipfile.BadZipFile(f"Corrupt ZIP member detected: {bad!r} in {zip_path}")
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in Path(name).parts or ":" in Path(name).parts[0]:
+                raise ValueError(f"Unsafe path in ZIP: {info.filename!r}")
+            target = (dest_dir / name).resolve()
+            if dest_resolved not in target.parents and target != dest_resolved:
+                raise ValueError(f"ZIP slip path rejected: {info.filename!r}")
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            target = dest_dir / info.filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as out:
+                shutil.copyfileobj(src, out)
+
+
+def _load_v61_cache_dir(
+    root: Path,
+    source_label: Path,
+    *,
+    expected_queries: int,
+    expected_s3_scores: int,
+    strict: bool,
+) -> dict[str, Any]:
     stage2_path = root / "stage2_pools.npz"
     stage3_path = root / "stage3_global_logits.jsonl"
     l2_k50_path = root / "lever2_expansion_logits_k50.jsonl"
@@ -106,7 +145,7 @@ def load_v61_cache(
 
     missing = [p.name for p in (stage2_path, stage3_path, l2_k50_path, l2_k80_path) if not p.is_file()]
     if missing:
-        raise FileNotFoundError(f"Missing required V6.1 cache files in {root}: {', '.join(missing)}")
+        raise FileNotFoundError(f"Missing required V6.1 cache files in {source_label}: {', '.join(missing)}")
 
     pools, sr_maps = load_stage2_pools_npz(stage2_path)
     stage3_map = load_jsonl_by_id(stage3_path)
@@ -134,7 +173,7 @@ def load_v61_cache(
             )
 
     return {
-        "cache_dir": root,
+        "cache_dir": source_label,
         "pools": pools,
         "sr_maps": sr_maps,
         "stage1_map": stage1_map,
@@ -143,6 +182,40 @@ def load_v61_cache(
         "lever2_k80_map": lever2_k80_map,
         "stage3_score_count": s3_total_scores,
     }
+
+
+def load_v61_cache(
+    cache_dir: Path | str,
+    *,
+    expected_queries: int = 220,
+    expected_s3_scores: int = 17600,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Read-only loader for V6.1 cache directory OR `.zip` archive (`stage2_pools.npz` + JSONL logits)."""
+    source = Path(cache_dir)
+    if source.is_file() and source.suffix.lower() == ".zip":
+        with tempfile.TemporaryDirectory(prefix="vare_v7_cache_") as tmp:
+            tmp_root = Path(tmp)
+            _safe_extract_zip(source, tmp_root)
+            candidates = sorted(tmp_root.rglob("stage2_pools.npz"))
+            if not candidates:
+                raise FileNotFoundError(f"stage2_pools.npz not found inside V6.1 cache ZIP: {source}")
+            return _load_v61_cache_dir(
+                candidates[0].parent,
+                source,
+                expected_queries=expected_queries,
+                expected_s3_scores=expected_s3_scores,
+                strict=strict,
+            )
+    if not source.is_dir():
+        raise FileNotFoundError(f"V6.1 cache directory or ZIP not found: {source}")
+    return _load_v61_cache_dir(
+        source,
+        source,
+        expected_queries=expected_queries,
+        expected_s3_scores=expected_s3_scores,
+        strict=strict,
+    )
 
 
 def _merge_record(stage_name: str, existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
