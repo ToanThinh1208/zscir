@@ -32,7 +32,7 @@ from .cache import (
     validate_manifest,
     write_manifest,
 )
-from .config import POLICY_NAMES, apply_policy_preset, resolve_config, save_resolved_config
+from .config import CLI_POLICY_CHOICES, POLICY_NAMES, apply_policy_preset, resolve_config, save_resolved_config
 from .evaluate import (
     export_circo_test,
     export_locked_predictions,
@@ -385,6 +385,8 @@ def _run_stage3_policy_worker(
     existing_s3: dict[str, dict[str, Any]],
     existing_l2: dict[str, dict[str, Any]],
     existing_pq: dict[str, dict[str, Any]],
+    l2_k50_out: Path | None = None,
+    existing_l2_k50: dict[str, dict[str, Any]] | None = None,
     encode_texts=None,
     deadline: float | None = None,
     checkpoint_callback=None,
@@ -488,6 +490,37 @@ def _run_stage3_policy_worker(
                     batches += tel_l2["batches"]
                     m3_extra_gen_s = tel_l2["m3_extra_gen_s"]
                     append_jsonl_atomic_line(l2_out, l2_rec)
+
+                # When collecting for POLICY='all', also materialize Lever 2 K50 reusing all scored logits.
+                if (
+                    bool(cfg.get("collect_all_policies", False))
+                    and l2_k50_out is not None
+                    and len(pool_ids) > k_init
+                ):
+                    prev_l2_k50 = (existing_l2_k50 or {}).get(qid)
+                    if not (prev_l2_k50 and prev_l2_k50.get("logits") is not None):
+                        reused_pool = {**logits_base, **{str(k): float(v) for k, v in (l2_rec.get("logits") or {}).items()}}
+                        visible_k50 = {cid: float(logits_base[cid]) for cid in pool_ids[:k_init] if cid in logits_base}
+                        l2_k50_rec, tel_k50 = run_lever2_expansion(
+                            ds,
+                            q,
+                            vectors,
+                            lookup,
+                            hubness,
+                            hyp,
+                            pool_ids,
+                            sr_map,
+                            visible_k50,
+                            k_chosen=k_init,
+                            verifier=verifier,
+                            cfg=cfg,
+                            encode_texts=encode_texts,
+                            existing_extra_logits=reused_pool,
+                        )
+                        actual_calls += tel_k50["actual_vlm_calls"]
+                        cache_hits += tel_k50["cache_hits"]
+                        batches += tel_k50["batches"]
+                        append_jsonl_atomic_line(l2_k50_out, l2_k50_rec)
 
                 anchor_source = str(l2_rec.get("anchor_source", "k80"))
                 m3_info = l2_rec.get("m3_info")
@@ -698,6 +731,7 @@ def _dispatch_workers(
         elif stage_name == "stage3_policy":
             merge_stage_shards(run_dir / "stage3_global_logits.jsonl", shard_dir, "stage3_global_logits")
             merge_stage_shards(run_dir / "lever2_expansion_logits.jsonl", shard_dir, "lever2_expansion_logits")
+            merge_stage_shards(run_dir / "lever2_expansion_logits_k50.jsonl", shard_dir, "lever2_expansion_logits_k50")
             merge_stage_shards(run_dir / "per_query.jsonl", shard_dir, "per_query")
         for p in [*qfile_list, cfg_file]:
             p.unlink(missing_ok=True)
@@ -747,6 +781,8 @@ def run_live_pipeline(
 
     if mode == "test1" and dataset != "cirr":
         raise ValueError("mode='test1' is only supported for dataset='cirr'")
+    if policy == "all" and (is_circo_test or (dataset == "cirr" and mode == "test1")):
+        raise ValueError("policy='all' is only supported on labeled splits; choose a single locked policy for hidden Test splits.")
     if ds_override is not None:
         ds = ds_override
     elif is_circo_test:
@@ -901,6 +937,7 @@ def run_live_pipeline(
             pools, sr_maps = load_stage2_pools_npz(run_dir / "stage2_pools.npz")
             existing_s3 = merge_stage_shards(run_dir / "stage3_global_logits.jsonl", run_dir / ".shards", "stage3_global_logits")
             existing_l2 = merge_stage_shards(run_dir / "lever2_expansion_logits.jsonl", run_dir / ".shards", "lever2_expansion_logits")
+            existing_l2_k50 = merge_stage_shards(run_dir / "lever2_expansion_logits_k50.jsonl", run_dir / ".shards", "lever2_expansion_logits_k50")
             existing_pq = merge_stage_shards(run_dir / "per_query.jsonl", run_dir / ".shards", "per_query")
             pending_pq = [qid for qid in qids if qid not in existing_pq and qid in pools and qid in s1_map]
 
@@ -923,6 +960,8 @@ def run_live_pipeline(
                         existing_s3=existing_s3,
                         existing_l2=existing_l2,
                         existing_pq=existing_pq,
+                        l2_k50_out=run_dir / "lever2_expansion_logits_k50.jsonl",
+                        existing_l2_k50=existing_l2_k50,
                         encode_texts=encode_texts_override,
                         deadline=deadline,
                         checkpoint_callback=_pack_now,
@@ -985,6 +1024,7 @@ def run_live_pipeline(
             merge_stage_shards(run_dir / "stage1_hypotheses.jsonl", run_dir / ".shards", "stage1_hypotheses")
             merge_stage_shards(run_dir / "stage3_global_logits.jsonl", run_dir / ".shards", "stage3_global_logits")
             merge_stage_shards(run_dir / "lever2_expansion_logits.jsonl", run_dir / ".shards", "lever2_expansion_logits")
+            merge_stage_shards(run_dir / "lever2_expansion_logits_k50.jsonl", run_dir / ".shards", "lever2_expansion_logits_k50")
             merge_stage_shards(run_dir / "per_query.jsonl", run_dir / ".shards", "per_query")
             write_evaluation_bundle(run_dir, failure_rows=failures)
             _pack_now()
@@ -1048,6 +1088,7 @@ def run_autotest(
     gpus: list[int] | None = None,
     overrides: dict[str, Any] | None = None,
     run_test: bool = False,
+    test_policy: str = "m2_margin",
     strict_export: bool | None = None,
     # Optional dependency injection for fast CPU end-to-end tests:
     ds_override: Any = None,
@@ -1068,6 +1109,11 @@ def run_autotest(
 
     if mode == "test1" and dataset != "cirr":
         raise ValueError("mode='test1' is only supported for dataset='cirr'")
+    if policy == "all" and dataset == "cirr" and mode == "test1":
+        raise ValueError("policy='all' is not supported for unlabeled CIRR test1; choose a single locked policy.")
+    if test_policy not in POLICY_NAMES:
+        raise ValueError(f"test_policy must be one of {POLICY_NAMES}, got {test_policy!r}")
+    eff_test_policy = test_policy if policy == "all" else policy
 
     cfg, _config_hash, _prompt_hash = resolve_config(config_path, policy_name=policy, overrides=overrides)
     if ds_override is not None:
@@ -1097,7 +1143,7 @@ def run_autotest(
 
     s2_npz_path = main_run_dir / "stage2_pools.npz"
     pq_map = load_jsonl_by_id(main_run_dir / "per_query.jsonl")
-    pools, _ = load_stage2_pools_npz(s2_npz_path)
+    pools, sr_maps = load_stage2_pools_npz(s2_npz_path)
     full_orders = load_stage2_full_orders_npz(s2_npz_path)
     main_rankings = _reconstruct_rankings(pq_map, pools, full_orders=full_orders, dataset_name=dataset)
     main_traces = [pq_map[q["id"]] for q in ds.queries if q["id"] in pq_map]
@@ -1112,24 +1158,82 @@ def run_autotest(
     eff_strict = (mode in ("full", "test1")) if strict_export is None else bool(strict_export)
 
     if hasattr(ds, "labels") and ds.labels:
-        eval_result = score_labeled_predictions(
-            dataset,
-            ds.queries,
-            ds.labels,
-            {policy: main_rankings},
-            control_method=policy,
-            seed=int(cfg.get("seed", 17)),
-            bootstrap=int(cfg.get("bootstrap", 10000)),
-            budgets_by_method=main_budget,
-        )
-        write_evaluation_bundle(
-            main_run_dir,
-            metrics_rows=eval_result["metrics_rows"],
-            budget_rows=eval_result["budget_rows"],
-            paired_ci_rows=eval_result["paired_ci_rows"],
-            failure_rows=[],
-        )
-        export_locked_predictions(dataset, ds.split, main_rankings, main_run_dir / "predictions")
+        if policy == "all":
+            s3_map = load_jsonl_by_id(main_run_dir / "stage3_global_logits.jsonl")
+            l2_k50_map = load_jsonl_by_id(main_run_dir / "lever2_expansion_logits_k50.jsonl")
+            l2_k80_map = load_jsonl_by_id(main_run_dir / "lever2_expansion_logits.jsonl")
+            rankings_by_method: dict[str, dict[str, list[str]]] = {}
+            budgets_by_method: dict[str, dict[str, Any]] = {}
+            for pname in POLICY_NAMES:
+                p_cfg = apply_policy_preset(cfg, pname)
+                p_ranks: dict[str, list[str]] = {}
+                p_traces: list[dict[str, Any]] = []
+                for q in ds.queries:
+                    qid = str(q["id"])
+                    tr = replay_query_policy(
+                        qid,
+                        pools[qid],
+                        sr_maps[qid],
+                        (s3_map.get(qid) or {}).get("logits") or {},
+                        l2_k50_map.get(qid),
+                        l2_k80_map.get(qid),
+                        p_cfg,
+                        reference_id=q["reference"],
+                    )
+                    full_after = list(tr["rank_after"])
+                    seen_after = set(full_after)
+                    for cid in full_orders.get(qid, []):
+                        if cid != q["reference"] and cid not in seen_after:
+                            full_after.append(cid)
+                            seen_after.add(cid)
+                    p_ranks[qid] = full_after
+                    p_traces.append(tr)
+                rankings_by_method[pname] = p_ranks
+                budgets_by_method[pname] = _summarize_budget(p_traces, is_replay=True)
+
+            eval_result = score_labeled_predictions(
+                dataset,
+                ds.queries,
+                ds.labels,
+                rankings_by_method,
+                control_method="v61_k80",
+                seed=int(cfg.get("seed", 17)),
+                bootstrap=int(cfg.get("bootstrap", 10000)),
+                budgets_by_method=budgets_by_method,
+            )
+            combined_budget = [
+                {"dataset": dataset, "method": "all_live_gpu_pass", **main_budget[policy]},
+                *eval_result["budget_rows"],
+            ]
+            write_evaluation_bundle(
+                main_run_dir,
+                metrics_rows=eval_result["metrics_rows"],
+                budget_rows=combined_budget,
+                paired_ci_rows=eval_result["paired_ci_rows"],
+                failure_rows=[],
+            )
+            export_locked_predictions(
+                dataset, ds.split, rankings_by_method[eff_test_policy], main_run_dir / "predictions"
+            )
+        else:
+            eval_result = score_labeled_predictions(
+                dataset,
+                ds.queries,
+                ds.labels,
+                {policy: main_rankings},
+                control_method=policy,
+                seed=int(cfg.get("seed", 17)),
+                bootstrap=int(cfg.get("bootstrap", 10000)),
+                budgets_by_method=main_budget,
+            )
+            write_evaluation_bundle(
+                main_run_dir,
+                metrics_rows=eval_result["metrics_rows"],
+                budget_rows=eval_result["budget_rows"],
+                paired_ci_rows=eval_result["paired_ci_rows"],
+                failure_rows=[],
+            )
+            export_locked_predictions(dataset, ds.split, main_rankings, main_run_dir / "predictions")
     elif dataset == "cirr" and ds.split == "test1":
         from zscir.cirr import export_cirr_test1
 
@@ -1172,7 +1276,7 @@ def run_autotest(
             mode,
             data_dir,
             out_root,
-            policy=policy,
+            policy=eff_test_policy,
             run_id=run_id,
             config_path=config_path,
             prev_checkpoint_zip=prev_test_checkpoint_zip,
@@ -1219,13 +1323,14 @@ def run_autotest(
         )
         write_evaluation_bundle(
             test_run_dir,
-            budget_rows=[{"dataset": "circo_test", "method": policy, **test_budget}],
+            budget_rows=[{"dataset": "circo_test", "method": eff_test_policy, **test_budget}],
             failure_rows=[],
         )
         extra_dirs.append(("circo_test", test_run_dir))
         circo_test_summary = {
             "status": "complete",
             "run_dir": str(test_run_dir),
+            "policy": eff_test_policy,
             "query_count": len(test_ds.queries),
             "exported": {k: str(v) for k, v in exported.items()},
             "checkpoint_zip": test_live["checkpoint_zip"],
@@ -1238,7 +1343,7 @@ def run_autotest(
             "test1",
             data_dir,
             out_root,
-            policy=policy,
+            policy=eff_test_policy,
             run_id=run_id,
             config_path=config_path,
             prev_checkpoint_zip=prev_test_checkpoint_zip,
@@ -1279,13 +1384,14 @@ def run_autotest(
         )
         write_evaluation_bundle(
             test_run_dir,
-            budget_rows=[{"dataset": "cirr_test1", "method": policy, **test_budget}],
+            budget_rows=[{"dataset": "cirr_test1", "method": eff_test_policy, **test_budget}],
             failure_rows=[],
         )
         extra_dirs.append(("cirr_test1", test_run_dir))
         cirr_test1_summary = {
             "status": "complete",
             "run_dir": str(test_run_dir),
+            "policy": eff_test_policy,
             "query_count": len(test_ds.queries),
             "exported": {"recall": str(recall_p), "recall_subset": str(subset_p)},
             "checkpoint_zip": test_live["checkpoint_zip"],
@@ -1352,12 +1458,15 @@ def _worker_main(args: argparse.Namespace) -> None:
         pools, sr_maps = load_stage2_pools_npz(run_dir / "stage2_pools.npz")
         existing_s3 = load_jsonl_by_id(run_dir / "stage3_global_logits.jsonl")
         existing_l2 = load_jsonl_by_id(run_dir / "lever2_expansion_logits.jsonl")
+        existing_l2_k50 = load_jsonl_by_id(run_dir / "lever2_expansion_logits_k50.jsonl")
         existing_pq = load_jsonl_by_id(run_dir / "per_query.jsonl")
         s3_shard = shard_dir / f"stage3_global_logits_rank{args.rank}.jsonl"
         l2_shard = shard_dir / f"lever2_expansion_logits_rank{args.rank}.jsonl"
+        l2_k50_shard = shard_dir / f"lever2_expansion_logits_k50_rank{args.rank}.jsonl"
         pq_shard = shard_dir / f"per_query_rank{args.rank}.jsonl"
         existing_s3.update(load_jsonl_by_id(s3_shard))
         existing_l2.update(load_jsonl_by_id(l2_shard))
+        existing_l2_k50.update(load_jsonl_by_id(l2_k50_shard))
         existing_pq.update(load_jsonl_by_id(pq_shard))
         encode_texts = _make_clip_text_encoder(cfg, device="cpu")
         ok, _failures = _run_stage3_policy_worker(
@@ -1377,6 +1486,8 @@ def _worker_main(args: argparse.Namespace) -> None:
             existing_s3=existing_s3,
             existing_l2=existing_l2,
             existing_pq=existing_pq,
+            l2_k50_out=l2_k50_shard,
+            existing_l2_k50=existing_l2_k50,
             encode_texts=encode_texts,
             deadline=deadline,
             zip_every_queries=int(cfg.get("zip_every_queries", 25)),
@@ -1419,7 +1530,7 @@ def main() -> None:
     def _add_common_live(p: argparse.ArgumentParser) -> None:
         p.add_argument("--dataset", default="circo", choices=("circo", "cirr", "fashioniq", "genecis"))
         p.add_argument("--mode", default="smoke", choices=("smoke", "full", "test1"))
-        p.add_argument("--policy", default="v61_k80", choices=POLICY_NAMES)
+        p.add_argument("--policy", default="v61_k80", choices=CLI_POLICY_CHOICES)
         p.add_argument("--data-dir", required=True)
         p.add_argument("--out-root", required=True)
         p.add_argument("--run-id", default="default")
@@ -1447,6 +1558,7 @@ def main() -> None:
     _add_common_live(p_auto)
     p_auto.add_argument("--prev-test-checkpoint-zip")
     p_auto.add_argument("--run-test", action="store_true", help="Also run hidden Test split (CIRCO test.json / CIRR test1) after Val")
+    p_auto.add_argument("--test-policy", default="m2_margin", choices=POLICY_NAMES, help="Locked single policy used for hidden Test when --policy=all")
 
     p_w = sub.add_parser("_worker", help=argparse.SUPPRESS)
     p_w.add_argument("--worker-stage", required=True)
@@ -1521,6 +1633,7 @@ def main() -> None:
             gpus=gpus,
             overrides=overrides,
             run_test=bool(args.run_test),
+            test_policy=args.test_policy,
         )
         print(json.dumps(res, indent=2), flush=True)
 

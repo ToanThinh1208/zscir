@@ -570,15 +570,16 @@ class CircoTestAndBenchmarksTests(unittest.TestCase):
             env.update(RESUME=True, CHECKPOINT=None)
             with self.assertRaises(FileNotFoundError):
                 exec(code[2], env)
-            ckpt = first / "circo_smoke_m2_margin_checkpoint_latest.zip"
-            _, digest, _ = config.resolve_config(policy_name="m2_margin")
+            ckpt = first / "circo_smoke_all_checkpoint_latest.zip"
+            _, digest, _ = config.resolve_config(policy_name="all")
             with zipfile.ZipFile(ckpt, "w") as z:
                 z.writestr("manifest.json", json.dumps(dict(
-                    dataset="circo", split="smoke", policy="m2_margin", config_hash=digest,
+                    dataset="circo", split="smoke", policy="all", config_hash=digest,
                     run_id="previous", updated_at="2026-12-26T00:00:00Z")))
             exec(code[2], env)
             self.assertEqual(env["PREV"], ["--prev-checkpoint-zip", ckpt])
             self.assertIn("previous", env["COMMON"])
+            self.assertFalse(env["DO_TEST"])
             env["run_v7"] = mock.Mock()
             exec(code[3], env)
             exec(code[4], env)
@@ -586,9 +587,117 @@ class CircoTestAndBenchmarksTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in calls], ["live", "autotest"])
             self.assertIn(ckpt, calls[0].args)
             self.assertNotIn("--run-test", calls[1].args)
-            env.update(POLICY="m1_m2", CHECKPOINT=ckpt)
+            self.assertIn("--test-policy", calls[1].args)
+
+            # Auto-dispatch checks by DATASET with MODE in ('smoke', 'full') only
+            env_auto = dict(env, RESUME=False, CHECKPOINT=None)
+            save(root / "captions/cap.rc2.val.json", [])
+            save(root / "captions/cap.rc2.test1.json", [])
+            save(root / "captions/cap.dress.val.json", [])
+            # CIRCO full + RUN_TEST=True -> do_test=True
+            _, c_circo, _, _, do_t, eff_p, eff_tp = env_auto["prepare_run"](
+                False, "circo", "full", True, "all", "m2_margin", root, None
+            )
+            self.assertTrue(do_t)
+            self.assertEqual(eff_p, "all")
+            self.assertEqual(eff_tp, "m2_margin")
+            self.assertIn("full", c_circo)
+            # CIRR full + RUN_TEST=True -> Val then test1
+            _, c_cirr, _, _, do_t, eff_p, eff_tp = env_auto["prepare_run"](
+                False, "cirr", "full", True, "all", "m1_m2", root, None
+            )
+            self.assertTrue(do_t)
+            self.assertEqual(eff_p, "all")
+            self.assertEqual(eff_tp, "m1_m2")
+            self.assertIn("full", c_cirr)
+            # CIRR full + RUN_TEST='only' -> test1 standalone with locked TEST_POLICY
+            _, c_t1, _, _, do_t, eff_p, eff_tp = env_auto["prepare_run"](
+                False, "cirr", "full", "only", "all", "m2_margin", root, None
+            )
+            self.assertFalse(do_t)
+            self.assertEqual(eff_p, "m2_margin")
+            self.assertIn("test1", c_t1)
+            # FashionIQ + RUN_TEST=True -> no hidden test split
+            _, _, _, _, do_t, _, _ = env_auto["prepare_run"](
+                False, "fashioniq", "full", True, "all", "m2_margin", root, None
+            )
+            self.assertFalse(do_t)
+            # Invalid MODE rejected
+            with self.assertRaises(ValueError):
+                env_auto["prepare_run"](False, "circo", "full_test", False, "all", "m2_margin", root, None)
+            with self.assertRaises(ValueError):
+                env_auto["prepare_run"](False, "circo", "full", "only", "all", "m2_margin", root, None)
+
+            env.update(POLICY="m1_m2", CHECKPOINT=ckpt, RESUME=True)
             with self.assertRaises(FileNotFoundError):
                 exec(code[2], env)
+
+    def test_policy_all_single_gpu_pass_evaluates_all_10_policies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            val_ds, test_ds, gids, vecs = _make_synthetic_circo(root / "data", n_val=3, n_test=2, n_gallery=90)
+            out_root = root / "out"
+            mock_vlm = _MockVLM()
+
+            live = runner.run_live_pipeline(
+                "circo",
+                "smoke",
+                root / "data",
+                out_root,
+                policy="all",
+                run_id="all10",
+                ds_override=val_ds,
+                vlm_override=mock_vlm,
+                encode_texts_override=_fake_encode,
+                gallery_override=(gids, vecs),
+            )
+            self.assertEqual(live["status"], "complete")
+            val_dir = Path(live["run_dir"])
+            self.assertTrue((val_dir / "lever2_expansion_logits_k50.jsonl").is_file())
+            self.assertTrue((val_dir / "lever2_expansion_logits.jsonl").is_file())
+
+            # Unlabeled Test splits must reject policy='all'
+            with self.assertRaisesRegex(ValueError, "policy='all'"):
+                runner.run_live_pipeline(
+                    "circo", "smoke", root / "data", out_root, policy="all", run_id="bad", is_circo_test=True, ds_override=test_ds
+                )
+
+            auto = runner.run_autotest(
+                "circo",
+                "smoke",
+                root / "data",
+                out_root,
+                policy="all",
+                run_id="all10",
+                run_test=True,
+                test_policy="m2_margin",
+                strict_export=False,
+                ds_override=val_ds,
+                test_ds_override=test_ds,
+                vlm_override=mock_vlm,
+                encode_texts_override=_fake_encode,
+                gallery_override=(gids, vecs),
+            )
+            self.assertEqual(auto["status"], "complete")
+            self.assertEqual(len(auto["metrics_rows"]), 10)
+            methods = {r["method"] for r in auto["metrics_rows"]}
+            self.assertEqual(methods, set(config.POLICY_NAMES))
+            self.assertEqual(auto["circo_test"]["policy"], "m2_margin")
+            self.assertEqual(auto["circo_test"]["query_count"], 2)
+
+            # Verify budget.csv records real live_gpu collection pass + 10 replay policy rows
+            import csv
+
+            with (val_dir / "budget.csv").open(encoding="utf-8") as f:
+                b_rows = list(csv.DictReader(f))
+            b_methods = {r["method"] for r in b_rows}
+            self.assertIn("all_live_gpu_pass", b_methods)
+            self.assertEqual(len(b_rows), 11)
+            gpu_row = next(r for r in b_rows if r["method"] == "all_live_gpu_pass")
+            self.assertEqual(gpu_row["execution_mode"], "live_gpu")
+            with (val_dir / "paired_ci.csv").open(encoding="utf-8") as f:
+                ci_rows = list(csv.DictReader(f))
+            self.assertEqual(len(ci_rows), 9)
 
 
 class ReviewFixRegressionTests(unittest.TestCase):

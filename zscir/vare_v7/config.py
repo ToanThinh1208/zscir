@@ -76,6 +76,8 @@ POLICY_NAMES: tuple[str, ...] = (
     "m2_m3",
     "m1_m2_m3",
 )
+ALL_POLICY_NAME = "all"
+CLI_POLICY_CHOICES: tuple[str, ...] = (ALL_POLICY_NAME, *POLICY_NAMES)
 
 _NUM_INT_RE = re.compile(r"^-?\d+$")
 _NUM_FLOAT_RE = re.compile(r"^-?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d+[eE][+-]?\d+)$")
@@ -362,14 +364,27 @@ def validate_required_v61_keys(cfg: dict[str, Any]) -> None:
 
 
 def apply_policy_preset(cfg: dict[str, Any], policy_name: str) -> dict[str, Any]:
-    """Apply a named policy preset onto a deep copy of `cfg`."""
+    """Apply a named policy preset (or `'all'` single-pass K50+K80 collection) onto a deep copy of `cfg`."""
     presets = cfg.get("policy_presets") or {}
+    if policy_name == ALL_POLICY_NAME:
+        base_name = "v61_k80"
+        if base_name not in presets:
+            raise ValueError(f"Missing base preset {base_name!r} required for policy='all'")
+        out = copy.deepcopy(cfg)
+        for k, v in presets[base_name].items():
+            out[k] = copy.deepcopy(v)
+        out["policy_name"] = ALL_POLICY_NAME
+        out["collect_all_policies"] = True
+        return out
     if policy_name not in presets:
-        raise ValueError(f"Unknown policy preset {policy_name!r}. Valid presets: {sorted(presets)}")
+        raise ValueError(
+            f"Unknown policy preset {policy_name!r}. Valid presets: {[ALL_POLICY_NAME, *sorted(presets)]}"
+        )
     out = copy.deepcopy(cfg)
     for k, v in presets[policy_name].items():
         out[k] = copy.deepcopy(v)
     out["policy_name"] = policy_name
+    out["collect_all_policies"] = False
     return out
 
 
